@@ -167,6 +167,58 @@ void convert_tensor(void* src,
     }
 }
 
+static void convert_tensor_with_row_scale(void* src,
+                                          ggml_type src_type,
+                                          void* dst,
+                                          ggml_type dst_type,
+                                          int64_t nrows,
+                                          int64_t n_per_row,
+                                          const std::vector<float>& row_scale,
+                                          const std::vector<float>& imatrix) {
+    const int64_t chunk_rows  = std::max<int64_t>(1, (int64_t(1) << 20) / n_per_row);
+    const size_t src_row_size = ggml_row_size(src_type, n_per_row);
+    const size_t dst_row_size = ggml_row_size(dst_type, n_per_row);
+    std::vector<float> rows;
+    for (int64_t first = 0; first < nrows; first += chunk_rows) {
+        const int64_t count = std::min(chunk_rows, nrows - first);
+        rows.resize(static_cast<size_t>(count * n_per_row));
+        convert_tensor((char*)src + first * src_row_size, src_type, rows.data(), GGML_TYPE_F32, (int)count, (int)n_per_row);
+        for (int64_t row = 0; row < count; row++) {
+            const float scale = row_scale.size() == 1 ? row_scale[0] : row_scale[first + row];
+            float* values     = rows.data() + row * n_per_row;
+            for (int64_t i = 0; i < n_per_row; i++) {
+                values[i] *= scale;
+            }
+        }
+        convert_tensor(rows.data(), GGML_TYPE_F32, (char*)dst + first * dst_row_size, dst_type, (int)count, (int)n_per_row, imatrix);
+    }
+}
+
+static bool read_weight_scale_values(const ModelFileData& fdata, const TensorStorage& scale, std::vector<float>& values) {
+    if (fdata.is_zip || scale.is_f64 || scale.is_i64 || scale.nelements() <= 0) {
+        LOG_ERROR("cannot fold weight scale '%s' from '%s'", scale.name.c_str(), fdata.path.c_str());
+        return false;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(scale.nbytes()));
+    bool read = false;
+    if (fdata.mmapped) {
+        read = fdata.mmapped->copy_data(raw.data(), raw.size(), scale.offset);
+    } else {
+        std::ifstream file(std::filesystem::u8path(fdata.path), std::ios::binary);
+        file.seekg(scale.offset);
+        file.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        read = static_cast<bool>(file);
+    }
+    if (!read) {
+        LOG_ERROR("failed to read weight scale '%s' from '%s'", scale.name.c_str(), fdata.path.c_str());
+        return false;
+    }
+    values.resize(static_cast<size_t>(scale.nelements()));
+    convert_tensor(raw.data(), scale.type, values.data(), GGML_TYPE_F32,
+                   (int)(scale.nelements() / scale.ne[0]), (int)scale.ne[0]);
+    return true;
+}
+
 /*================================================= ModelLoader ==================================================*/
 
 ModelLoader::ModelLoader()
@@ -1228,6 +1280,21 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
     const int64_t t_start          = start_time;
     int last_n_threads             = 1;
     SDVersion imatrix_version      = (version_ == VERSION_COUNT) ? get_sd_version() : version_;
+    std::atomic<size_t> folded_weight_count(0);
+
+    // A weight scale is never requested once Linear folds it, so look it up across every file.
+    std::unordered_map<std::string, std::pair<const ModelFileData*, const TensorStorage*>> storage_index;
+    auto find_storage = [&](const std::string& name) -> std::pair<const ModelFileData*, const TensorStorage*> {
+        if (storage_index.empty()) {
+            for (const auto& fdata : file_data) {
+                for (const auto& tensor_storage : fdata.tensors) {
+                    storage_index.emplace(tensor_storage.name, std::make_pair(&fdata, &tensor_storage));
+                }
+            }
+        }
+        auto found = storage_index.find(name);
+        return found == storage_index.end() ? std::make_pair(nullptr, nullptr) : found->second;
+    };
 
     for (size_t file_index = 0; file_index < file_data.size(); ++file_index) {
         auto& fdata                  = file_data[file_index];
@@ -1250,6 +1317,31 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         }
         if (tensors_to_process.empty()) {
             continue;
+        }
+
+        std::unordered_map<std::string, std::vector<float>> folded_weight_scales;
+        bool scales_failed = false;
+        for (const TensorStorage* weight : tensors_to_process) {
+            if (!tensor_storage_is_f8(*weight) || weight->expected_type == GGML_TYPE_COUNT || !ends_with(weight->name, ".weight")) {
+                continue;
+            }
+            const auto [scale_file, scale] = find_storage(weight->name + "_scale");
+            if (scale == nullptr) {
+                continue;
+            }
+            std::vector<float> values;
+            const int64_t nrows = weight->nelements() / weight->ne[0];
+            if (!read_weight_scale_values(*scale_file, *scale, values) ||
+                (values.size() != 1 && static_cast<int64_t>(values.size()) != nrows)) {
+                LOG_ERROR("cannot fold weight scale '%s' into '%s'", scale->name.c_str(), weight->name.c_str());
+                scales_failed = true;
+                break;
+            }
+            folded_weight_scales.emplace(weight->name, std::move(values));
+        }
+        if (scales_failed) {
+            success = false;
+            break;
         }
         sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
         if (log_progress) {
@@ -1446,13 +1538,26 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         }
                         std::string processed_name = convert_tensor_name(tensor_storage.name, imatrix_version);
                         std::vector<float> imatrix = get_imatrix_collector().get_values(processed_name);
-                        convert_tensor((void*)target_buf,
-                                       tensor_storage.type,
-                                       convert_buf,
-                                       dst_tensor->type,
-                                       (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
-                                       (int)tensor_storage.ne[0],
-                                       std::move(imatrix));
+                        auto folded_scale          = folded_weight_scales.find(tensor_storage.name);
+                        if (folded_scale != folded_weight_scales.end() && tensor_folds_weight_scale(tensor_storage, dst_tensor->type)) {
+                            convert_tensor_with_row_scale((void*)target_buf,
+                                                          tensor_storage.type,
+                                                          convert_buf,
+                                                          dst_tensor->type,
+                                                          tensor_storage.nelements() / tensor_storage.ne[0],
+                                                          tensor_storage.ne[0],
+                                                          folded_scale->second,
+                                                          imatrix);
+                            folded_weight_count.fetch_add(1);
+                        } else {
+                            convert_tensor((void*)target_buf,
+                                           tensor_storage.type,
+                                           convert_buf,
+                                           dst_tensor->type,
+                                           (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
+                                           (int)tensor_storage.ne[0],
+                                           std::move(imatrix));
+                        }
                     } else {
                         convert_buf = read_buf;
                     }
@@ -1524,6 +1629,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                    (memcpy_time_ms.load() / (float)last_n_threads) / 1000.f,
                    (convert_time_ms.load() / (float)last_n_threads) / 1000.f,
                    (copy_to_backend_time_ms.load() / (float)last_n_threads) / 1000.f);
+    }
+    if (folded_weight_count.load() > 0) {
+        LOG_DEBUG("folded weight_scale into %zu converted float8 weights", folded_weight_count.load());
     }
     return success && validate_sources(target_tensor_names);
 }

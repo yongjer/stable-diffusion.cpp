@@ -140,6 +140,29 @@ struct TensorStorage {
     }
 };
 
+inline bool tensor_storage_is_f8(const TensorStorage& tensor_storage) {
+    if (tensor_storage.is_f8_e4m3 || tensor_storage.is_f8_e5m2) {
+        return true;
+    }
+#ifndef SD_USE_UPSTREAM_GGML
+    return tensor_storage.type == GGML_TYPE_F8_E4M3 || tensor_storage.type == GGML_TYPE_F8_E5M2;
+#else
+    return false;
+#endif
+}
+
+// A scaled float8 weight stores weight / weight_scale. When a type override converts it at load,
+// the loader multiplies weight_scale into the converted rows and Linear drops its separate
+// multiply. Otherwise the unscaled product can overflow matmuls that accumulate in f16.
+// Model code and the loader must both use this predicate on the final weight type.
+inline bool tensor_folds_weight_scale(const TensorStorage& weight, ggml_type dst_type) {
+    if (!tensor_storage_is_f8(weight) || weight.expected_type == GGML_TYPE_COUNT || dst_type == weight.type) {
+        return false;
+    }
+    return dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_BF16 ||
+           (ggml_is_quantized(dst_type) && ggml_blck_size(dst_type) > 1);
+}
+
 struct TensorWriteInfo {
     int64_t ne[SD_MAX_DIMS] = {1, 1, 1, 1, 1};
     int n_dims              = 0;
