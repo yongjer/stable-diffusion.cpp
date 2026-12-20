@@ -105,7 +105,10 @@ protected:
         }
         const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
         auto weight_scale_storage     = tensor_storage_map.find(prefix + "weight_scale");
-        if (weight_scale_storage != tensor_storage_map.end()) {
+        const bool fold_weight_scale  = weight_storage != tensor_storage_map.end() &&
+                                       weight_scale_storage != tensor_storage_map.end() &&
+                                       tensor_folds_weight_scale(weight_storage->second, wtype);
+        if (weight_scale_storage != tensor_storage_map.end() && !fold_weight_scale) {
             const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
             params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
             has_weight_scale              = true;
