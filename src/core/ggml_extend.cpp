@@ -609,6 +609,10 @@ ggml_tensor* ggml_ext_cast_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* a) {
         out             = ggml_reshape(ctx, out, a);
         // auto out = ggml_cast(ctx, a, GGML_TYPE_F32);
         return out;
+    } else if (ggml_blck_size(a->type) > 1) {
+        // The matmul below views the weight as one element per row, which a block-quantized
+        // row cannot hold: its row size rounds down and the dequantized copy overruns its buffer.
+        return ggml_cast(ctx, a, GGML_TYPE_F32);
     } else {
         auto out         = ggml_reshape_2d(ctx, a, 1, ggml_nelements(a));
         ggml_tensor* one = ggml_ext_ones(runner_ctx, 1, 1, 1, 1);  // [1,]
