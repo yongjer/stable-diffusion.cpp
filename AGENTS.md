@@ -25,7 +25,9 @@ Before analyzing or modifying the repository:
 
 Agents must not:
 
-* Run `git push`, create PRs, or submit issue/PR comments on the user's behalf.
+* Push to `upstream` (leejet/stable-diffusion.cpp), create PRs, or submit
+  issue/PR comments on the user's behalf. Pushing to `origin` (this personal
+  fork, yongjer/stable-diffusion.cpp) is allowed.
 * Create commits unless the user explicitly requests that specific commit.
 * Modify `ggml/`, `thirdparty/`, or `examples/server/frontend/` unless
   explicitly requested and necessary.
