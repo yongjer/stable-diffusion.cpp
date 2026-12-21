@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "bf16.h"
+#include "convrot_kernel.h"
 #include "core/ggml_extensions.h"
 #include "rms_affine.h"
 
@@ -249,6 +250,193 @@ namespace SD_CUDA_NAMESPACE {
                 error = cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream);
             return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
+        template <bool tanh_gate>
+        static __global__ void rms_affine_convrot_h256(const float* __restrict__ out,
+                                                       const float* __restrict__ residual,
+                                                       const float* __restrict__ w_post,
+                                                       const float* __restrict__ gate,
+                                                       const float* __restrict__ w_pre,
+                                                       const float* __restrict__ mod_scale,
+                                                       float* __restrict__ x_new,
+                                                       int8_t* __restrict__ dst_q,
+                                                       float* __restrict__ scales,
+                                                       int k,
+                                                       int rows,
+                                                       float eps_post,
+                                                       float eps_pre) {
+            constexpr int group_size = 256;
+            const int row            = int(blockIdx.x);
+            const int tid            = threadIdx.x;
+            if (row >= rows)
+                return;
+
+            extern __shared__ float smem[];
+            __shared__ float shared_red[32];
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            const int k4   = k >> 2;
+
+            const auto* out4   = reinterpret_cast<const float4*>(out + int64_t(row) * k);
+            const auto* res4   = reinterpret_cast<const float4*>(residual + int64_t(row) * k);
+            const auto* wp4    = reinterpret_cast<const float4*>(w_post);
+            const auto* g4     = reinterpret_cast<const float4*>(gate);
+            auto* xnew4        = reinterpret_cast<float4*>(x_new + int64_t(row) * k);
+            auto* smem4        = reinterpret_cast<float4*>(smem);
+
+            // Pass 1: load `out` once into SMEM and accumulate sum-of-squares for post-norm.
+            float sum_post = 0.0f;
+            for (int i = tid; i < k4; i += 256) {
+                const float4 o = out4[i];
+                smem4[i]       = o;
+                sum_post       = __fmaf_rn(o.x, o.x, sum_post);
+                sum_post       = __fmaf_rn(o.y, o.y, sum_post);
+                sum_post       = __fmaf_rn(o.z, o.z, sum_post);
+                sum_post       = __fmaf_rn(o.w, o.w, sum_post);
+            }
+            sum_post = warp_sum(sum_post);
+            if (lane == 0)
+                shared_red[warp] = sum_post;
+            __syncthreads();
+            const float inv_rms_post = rsqrtf(warp_sum(lane < 8 ? shared_red[lane] : 0.0f) / float(k) + eps_post);
+            __syncthreads();
+
+            // Pass 2: compute x_new = residual + gate * (out * inv_rms_post * w_post),
+            // write x_new to DRAM and SMEM, and accumulate sum-of-squares for next pre-norm.
+            float sum_pre = 0.0f;
+            for (int i = tid; i < k4; i += 256) {
+                const float4 o  = smem4[i];
+                const float4 r  = res4[i];
+                const float4 w2 = wp4[i];
+                float4 g        = g4[i];
+                if constexpr (tanh_gate) {
+                    g.x = tanhf(g.x);
+                    g.y = tanhf(g.y);
+                    g.z = tanhf(g.z);
+                    g.w = tanhf(g.w);
+                }
+                float4 xn;
+                xn.x = __fadd_rn(__fmul_rn(__fmul_rn(__fmul_rn(inv_rms_post, o.x), w2.x), g.x), r.x);
+                xn.y = __fadd_rn(__fmul_rn(__fmul_rn(__fmul_rn(inv_rms_post, o.y), w2.y), g.y), r.y);
+                xn.z = __fadd_rn(__fmul_rn(__fmul_rn(__fmul_rn(inv_rms_post, o.z), w2.z), g.z), r.z);
+                xn.w = __fadd_rn(__fmul_rn(__fmul_rn(__fmul_rn(inv_rms_post, o.w), w2.w), g.w), r.w);
+                xnew4[i] = xn;
+                smem4[i] = xn;
+                sum_pre  = __fmaf_rn(xn.x, xn.x, sum_pre);
+                sum_pre  = __fmaf_rn(xn.y, xn.y, sum_pre);
+                sum_pre  = __fmaf_rn(xn.z, xn.z, sum_pre);
+                sum_pre  = __fmaf_rn(xn.w, xn.w, sum_pre);
+            }
+            sum_pre = warp_sum(sum_pre);
+            if (lane == 0)
+                shared_red[warp] = sum_pre;
+            __syncthreads();
+            const float inv_rms_pre = rsqrtf(warp_sum(lane < 8 ? shared_red[lane] : 0.0f) / float(k) + eps_pre);
+            __syncthreads();
+
+            // Pass 3: next pre-norm + modulate + H256 rotation + row absmax directly from SMEM.
+            float local_max = 0.0f;
+            for (int group = warp; group < k / group_size; group += 8) {
+                float v[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int col = group * group_size + j * 32 + lane;
+                    float val     = __fmul_rn(__fmul_rn(smem[col], inv_rms_pre), w_pre[col]);
+                    val           = __fadd_rn(val, __fmul_rn(val, mod_scale[col]));
+                    v[j]          = val * (1.0f / 16.0f);
+                }
+                sd_convrot::rotate_h256(v, lane);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float rot = v[j];
+                    smem[group * group_size + j * 32 + lane] = rot;
+                    local_max = fmaxf(local_max, fabsf(rot));
+                }
+            }
+            local_max = sd_convrot::warp_reduce_max<32>(local_max);
+            if (lane == 0)
+                shared_red[warp] = local_max;
+            __syncthreads();
+            if (warp == 0) {
+                local_max = lane < 8 ? shared_red[lane] : 0.0f;
+                local_max = sd_convrot::warp_reduce_max<32>(local_max);
+                if (lane == 0) {
+                    const float row_scale = local_max / 127.0f;
+                    shared_red[0]         = row_scale;
+                    scales[row]           = row_scale;
+                }
+            }
+            __syncthreads();
+
+            // Pass 4: vectorized char4 INT8 quantization write.
+            const float row_scale = shared_red[0];
+            const float inv_scale = row_scale == 0.0f ? 0.0f : 1.0f / row_scale;
+            auto* dst4            = reinterpret_cast<char4*>(dst_q + int64_t(row) * k);
+            for (int i = tid; i < k4; i += 256) {
+                const float4 v = smem4[i];
+                auto q_elem    = [&](float x) -> signed char {
+                    int q = row_scale == 0.0f ? 0 : __float2int_rn(x * inv_scale);
+                    return static_cast<signed char>(max(-127, min(127, q)));
+                };
+                dst4[i] = make_char4(q_elem(v.x), q_elem(v.y), q_elem(v.z), q_elem(v.w));
+            }
+        }
+
+        static bool convrot_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
+            SDRMSAffineConvrotParams params;
+            if (!sd_ggml_rms_affine_convrot_describe(dst, &params))
+                return false;
+            const auto info  = cuda_device_info(device);
+            const auto* out  = dst->src[0];
+            const int64_t k  = out->ne[0];
+            const int64_t r  = ggml_nrows(out);
+            return info.device >= 0 && k >= 256 && k % 256 == 0 && r > 0 && r <= INT_MAX &&
+                   size_t(k) * sizeof(float) + 256 <= info.shared_memory;
+        }
+
+        static ggml_status convrot_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            auto* dst = nodes[0];
+            SDRMSAffineConvrotParams params;
+            if (!cuda_context(execution->backend, &context) || !sd_ggml_rms_affine_convrot_describe(dst, &params))
+                return GGML_STATUS_FAILED;
+            const auto* out = dst->src[0];
+            const int64_t k = out->ne[0], rows = ggml_nrows(out);
+            const int64_t padded = (rows + 3) / 4 * 4;
+            for (int i = 0; i < 6; ++i) {
+                if ((reinterpret_cast<uintptr_t>(dst->src[i]->data) & 15) != 0)
+                    return GGML_STATUS_FAILED;
+            }
+            if ((reinterpret_cast<uintptr_t>(dst->data) & 15) != 0)
+                return GGML_STATUS_FAILED;
+            auto stream          = static_cast<CUDAStream>(context.stream);
+            auto* base           = static_cast<char*>(dst->data);
+            auto* x_new          = reinterpret_cast<float*>(base);
+            auto* dst_q          = reinterpret_cast<int8_t*>(base + size_t(4) * size_t(rows) * size_t(k));
+            auto* scales         = reinterpret_cast<float*>(dst_q + size_t(padded) * size_t(k));
+            if (padded > rows) {
+                if (cuda_memset_async(dst_q + size_t(rows) * size_t(k), 0, size_t(padded - rows) * size_t(k), stream) != cuda_success)
+                    return GGML_STATUS_FAILED;
+            }
+            const size_t smem = size_t(k) * sizeof(float);
+            if (params.tanh_gate) {
+                if (smem >= (48 << 10) && cuda_set_shared_memory(rms_affine_convrot_h256<true>, int(smem)) != cuda_success)
+                    return GGML_STATUS_FAILED;
+                rms_affine_convrot_h256<true><<<unsigned(rows), 256, smem, stream>>>(
+                    static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
+                    static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
+                    static_cast<const float*>(dst->src[4]->data), static_cast<const float*>(dst->src[5]->data),
+                    x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre);
+            } else {
+                if (smem >= (48 << 10) && cuda_set_shared_memory(rms_affine_convrot_h256<false>, int(smem)) != cuda_success)
+                    return GGML_STATUS_FAILED;
+                rms_affine_convrot_h256<false><<<unsigned(rows), 256, smem, stream>>>(
+                    static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
+                    static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
+                    static_cast<const float*>(dst->src[4]->data), static_cast<const float*>(dst->src[5]->data),
+                    x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre);
+            }
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
     }
 
     int rms_affine_match(const ggml_cgraph* graph, int first) {
@@ -282,5 +470,15 @@ namespace SD_CUDA_NAMESPACE {
         desc.match    = sd_rms_affine::modulate_match;
         desc.optimize = nullptr;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        ggml_ext_kernel_desc rac = {};
+        rac.abi_version          = GGML_EXT_ABI_VERSION;
+        rac.name                 = "sd.rms_affine_convrot." SD_CUDA_NAME ".v1";
+        rac.op                   = GGML_OP_CUSTOM;
+        rac.custom_op            = sd_ggml_rms_affine_convrot_op();
+        rac.priority             = 100;
+        rac.supports             = sd_rms_affine::convrot_supports;
+        rac.execute              = sd_rms_affine::convrot_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &rac, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
 }

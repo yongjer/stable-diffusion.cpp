@@ -102,6 +102,23 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                            int convrot_group_size,
                                            float scale = 1.f);
 
+struct SDRMSAffineConvrotResult {
+    ggml_tensor* x_new = nullptr;
+    ggml_tensor* x_q   = nullptr;
+};
+
+SDRMSAffineConvrotResult ggml_ext_rms_affine_convrot(GGMLRunnerContext* runner_ctx,
+                                                     ggml_tensor* out,
+                                                     ggml_tensor* residual,
+                                                     ggml_tensor* w_post,
+                                                     ggml_tensor* gate,
+                                                     ggml_tensor* w_pre,
+                                                     ggml_tensor* mod_scale,
+                                                     float eps_post,
+                                                     float eps_pre,
+                                                     int group,
+                                                     bool tanh_gate);
+
 ggml_tensor* ggml_ext_pad_ext(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               int lp0,
@@ -213,6 +230,19 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     bool* used_flash_attn       = nullptr,
                                     int64_t sparse_exact_prefix = -1);
 
+ggml_tensor* ggml_ext_sage_rope_attn(GGMLRunnerContext* runner_ctx,
+                                     ggml_tensor* q,
+                                     ggml_tensor* k,
+                                     ggml_tensor* v,
+                                     ggml_tensor* q_w,
+                                     ggml_tensor* k_w,
+                                     ggml_tensor* pe,
+                                     float eps_q,
+                                     float eps_k,
+                                     bool interleaved,
+                                     SDAttentionType attn_type,
+                                     float kv_scale = 1.0f);
+
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]
     size_t input_index;
@@ -262,7 +292,31 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* w,
                                  ggml_tensor* b,
                                  int num_groups = 32,
-                                 float eps      = 1e-6f);
+                                 float eps      = 1e-6f,
+                                 bool silu      = false);
+
+ggml_tensor* ggml_ext_vae_nchw_to_nhwc_f16(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
+ggml_tensor* ggml_ext_vae_nhwc_f16_to_nchw_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int32_t out_channels);
+ggml_tensor* ggml_ext_vae_upsample2x_nhwc_f16(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
+ggml_tensor* ggml_ext_vae_gn_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* w,
+                                      ggml_tensor* b,
+                                      int num_groups = 32,
+                                      float eps      = 1e-6f,
+                                      bool silu      = false);
+ggml_tensor* ggml_ext_vae_conv2d_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                          ggml_tensor* x,
+                                          ggml_tensor* w,
+                                          ggml_tensor* b,
+                                          int pad_w,
+                                          int pad_h,
+                                          ggml_tensor* residual = nullptr,
+                                          int32_t pad_out_c     = 0);
+ggml_tensor* ggml_ext_vae_attn_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                        ggml_tensor* q,
+                                        ggml_tensor* k,
+                                        ggml_tensor* v);
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,
                                          ggml_tensor* timesteps,

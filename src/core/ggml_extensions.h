@@ -46,6 +46,39 @@ struct SDVAEChannelRMSNormParams {
 ggml_ext_op_t sd_ggml_vae_channel_rms_norm_op();
 bool sd_ggml_vae_channel_rms_norm_describe(const ggml_tensor* node, SDVAEChannelRMSNormParams* params);
 
+struct SDVAEGroupNormParams {
+    int32_t n_groups;
+    float eps;
+    int32_t silu;
+};
+
+ggml_ext_op_t sd_ggml_vae_group_norm_op();
+bool sd_ggml_vae_group_norm_describe(const ggml_tensor* node, SDVAEGroupNormParams* params);
+
+struct SDVAEConv2dNHWCParams {
+    int32_t pad_w;
+    int32_t pad_h;
+    int32_t pad_out_c;
+};
+
+ggml_ext_op_t sd_ggml_vae_nchw_to_nhwc_f16_op();
+bool sd_ggml_vae_nchw_to_nhwc_f16_describe(const ggml_tensor* node);
+
+ggml_ext_op_t sd_ggml_vae_nhwc_f16_to_nchw_f32_op();
+bool sd_ggml_vae_nhwc_f16_to_nchw_f32_describe(const ggml_tensor* node, int32_t* out_channels);
+
+ggml_ext_op_t sd_ggml_vae_upsample2x_nhwc_f16_op();
+bool sd_ggml_vae_upsample2x_nhwc_f16_describe(const ggml_tensor* node);
+
+ggml_ext_op_t sd_ggml_vae_gn_nhwc_f16_op();
+bool sd_ggml_vae_gn_nhwc_f16_describe(const ggml_tensor* node, SDVAEGroupNormParams* params);
+
+ggml_ext_op_t sd_ggml_vae_conv2d_nhwc_f16_op();
+bool sd_ggml_vae_conv2d_nhwc_f16_describe(const ggml_tensor* node, SDVAEConv2dNHWCParams* params);
+
+ggml_ext_op_t sd_ggml_vae_attn_nhwc_f16_op();
+bool sd_ggml_vae_attn_nhwc_f16_describe(const ggml_tensor* node);
+
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
 
@@ -116,6 +149,16 @@ constexpr SDI8QuantBlock sd_ggml_requantize_i8_block(ggml_type type) {
 }
 
 ggml_ext_op_t sd_ggml_convrot_op();
+
+struct SDRMSAffineConvrotParams {
+    float eps_post;
+    float eps_pre;
+    int32_t group;
+    int32_t tanh_gate;
+};
+
+ggml_ext_op_t sd_ggml_rms_affine_convrot_op();
+bool sd_ggml_rms_affine_convrot_describe(const ggml_tensor* node, SDRMSAffineConvrotParams* params);
 
 bool sd_ggml_i8_describe(const ggml_tensor* node, SDI8Operation* operation);
 
@@ -193,6 +236,19 @@ struct SDSageAttentionParams {
 ggml_ext_op_t sd_ggml_sage_attn_op();
 
 bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params);
+
+struct SDSageRopeAttentionParams {
+    float scale;
+    ggml_sage_attn_mode mode;
+    float v_scale;
+    float eps_q;
+    float eps_k;
+    int32_t interleaved;
+};
+
+ggml_ext_op_t sd_ggml_sage_rope_attn_op();
+
+bool sd_ggml_sage_rope_attn_describe(const ggml_tensor* node, SDSageRopeAttentionParams* params);
 
 struct SDSageMaskClassParams {
     int32_t block_rows;

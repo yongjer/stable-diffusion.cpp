@@ -218,7 +218,7 @@ namespace sd_i8_cutlass {
         using Weight                 = std::conditional_t<PackedW4, cutlass::int4b_t, int8_t>;
         using Tile                   = typename Config::Tile;
         using Warp                   = typename Config::Warp;
-        using Swizzle                = std::conditional_t<StreamK, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>;
+        using Swizzle                = std::conditional_t<StreamK, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Config::kBand>>;
         using Map                    = cutlass::epilogue::threadblock::OutputTileThreadLayout<Tile, Warp, float, 4, 1>;
         using Col                    = cutlass::epilogue::threadblock::VisitorColBroadcast<Map, float, cute::Stride<cute::_1, cute::_0, int>>;
         using Row                    = cutlass::epilogue::threadblock::VisitorRowBroadcast<Map, float, cute::Stride<cute::_0, cute::_1, int>>;
@@ -391,6 +391,17 @@ namespace sd_i8_cutlass {
         if (p.device.major == 8 && p.device.minor == 9 && p.activation == SDI8GemmActivation::Situ && !p.split &&
             p.rows >= 4096 && p.rows < 8192 && p.n == 16384 && p.k == 3072 &&
             configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 4>, false>>(p))
+            return true;
+        // On Ada, split SwiGLU (e.g. Z-Image w1+w3) fits two CTAs/SM with 128x128 3-stage Band=8.
+        if (p.device.major == 8 && p.device.minor == 9 && p.split && p.activation == SDI8GemmActivation::Swiglu &&
+            p.rows >= 2048 && p.rows < 8192 && p.n >= 16384 &&
+            configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 8>, false, true>>(p))
+            return true;
+        // On Ada (32 MB L2), wide-K projections (e.g. Z-Image w2 with K=10240, N=3840) thrash L2
+        // under Band=1 swizzling; Band=8 keeps activation bands resident across column tiles.
+        if (p.device.major == 8 && p.device.minor == 9 && !p.packed_w4 && !p.split &&
+            p.activation == SDI8GemmActivation::None && p.k >= 8192 && p.rows >= 2048 && p.rows < 8192 && p.n >= 2048 &&
+            configure_kernel<DenseTypes<TileConfig<128, 256, 64, 4, 8>, false>>(p))
             return true;
         auto try_tile = [&](Tile tile) {
             switch (tile) {

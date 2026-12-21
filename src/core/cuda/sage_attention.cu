@@ -18,6 +18,7 @@ namespace sd_cuda {
         int cc;
         int compiled_cc;
         bool fp4;
+        size_t shared_memory;
     };
 
     static ggml_sage_attn_mode sage_mode(const SageDevice& device, ggml_sage_attn_mode requested) {
@@ -130,6 +131,180 @@ namespace sd_cuda {
 
     static void sage_destroy(void*, void*) {}
 
+    static int sage_convrot_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+        static const bool disabled = [] {
+            const char* v = std::getenv("GGML_CUDA_DISABLE_FUSION");
+            return v && std::atoi(v) != 0;
+        }();
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (disabled || first + 2 >= ggml_graph_n_nodes(g))
+            return 0;
+        const auto* attn    = ggml_graph_node(g, first);
+        const auto* reshape = ggml_graph_node(g, first + 1);
+        const auto* quant   = ggml_graph_node(g, first + 2);
+        if (!sage_supports(device, attn, user_data))
+            return 0;
+        SDSageAttentionParams params;
+        if (!sd_ggml_sage_attn_describe(attn, &params))
+            return 0;
+        const auto& dev   = *static_cast<const SageDevice*>(user_data);
+        const auto kernel = sage_kernel(sage_mode(dev, params.mode));
+        if (kernel == sage::Kernel::Int8 || kernel == sage::Kernel::Fp4)
+            return 0;
+        const auto* q      = attn->src[0];
+        const int head_dim = int(q->ne[0]);
+        if (head_dim != sage::padded_head_dim(head_dim))
+            return 0;
+        if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != attn || reshape->view_offs != 0 ||
+            !ggml_is_contiguous(reshape) || reshape->ne[0] != int64_t(head_dim) * q->ne[2] ||
+            ggml_nelements(reshape) != ggml_nelements(attn))
+            return 0;
+        int group = 0;
+        if (!sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != reshape)
+            return 0;
+        const int64_t k    = reshape->ne[0];
+        const int64_t rows = ggml_nrows(reshape);
+        if (k <= 0 || k % 256 != 0 || rows <= 0 || rows > INT_MAX ||
+            size_t(k) * sizeof(float) + 256 > dev.shared_memory)
+            return 0;
+        return 3;
+    }
+
+    static ggml_status sage_convrot_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void* user_data) {
+        ggml_ext_gpu_context context;
+        if (!cuda_context(execution->backend, &context))
+            return GGML_STATUS_FAILED;
+        SDSageAttentionParams params;
+        if (!sd_ggml_sage_attn_describe(nodes[0], &params))
+            return GGML_STATUS_FAILED;
+        const auto mode   = sage_mode(*static_cast<const SageDevice*>(user_data), params.mode);
+        const auto kernel = sage_kernel(mode);
+        auto* data        = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+        auto stream       = static_cast<cudaStream_t>(context.stream);
+        auto* convrot_out = static_cast<int8_t*>(nodes[2]->data);
+        if (!sage::launch(stream, sage_problem(nodes[0], params), kernel, false, data, convrot_out))
+            return GGML_STATUS_FAILED;
+        return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    static bool sage_rope_supports(ggml_backend_dev_t, const ggml_tensor* op, void* user_data) {
+        const auto& dev = *static_cast<const SageDevice*>(user_data);
+        SDSageRopeAttentionParams params;
+        if (!sd_ggml_sage_rope_attn_describe(op, &params))
+            return false;
+        const auto mode   = sage_mode(dev, params.mode);
+        const auto kernel = sage_kernel(mode);
+        if (kernel != sage::Kernel::Fp8 && kernel != sage::Kernel::Fp8PlusPlus)
+            return false;
+        if (dev.cc < 89 || dev.compiled_cc < 89 || sage_cuda_version < 12040)
+            return false;
+        if (mode == GGML_SAGE_ATTN_2_PLUS_PLUS && (sage_cuda_version < 12080 || dev.cc == 90))
+            return false;
+        const auto* q = op->src[0];
+        const auto* k = op->src[1];
+        if ((reinterpret_cast<uintptr_t>(op->data) & 15) || q->ne[1] * q->ne[3] > 65535 || k->ne[1] * k->ne[3] > 65535)
+            return false;
+        return int64_t(128) * GGML_PAD(k->ne[2], 64) * k->ne[1] * k->ne[3] <= INT_MAX &&
+               int64_t(128) * GGML_PAD(q->ne[2], 128) * q->ne[1] * q->ne[3] <= INT_MAX;
+    }
+
+    static sage::Problem sage_rope_problem(const ggml_tensor* dst, const SDSageRopeAttentionParams& params) {
+        const auto* q  = dst->src[0];
+        const auto* k  = dst->src[1];
+        const auto* v  = dst->src[2];
+        const auto* qw = dst->src[3];
+        const auto* kw = dst->src[4];
+        const auto* pe = dst->src[5];
+        sage::Problem problem;
+        // Input v is [D, Hk, Lk, N] so token stride is nb[2], head stride is nb[1].
+        problem.v.data   = v->data;
+        problem.v.f16    = false;
+        problem.v.token  = int64_t(v->nb[2] / sizeof(float));
+        problem.v.head   = int64_t(v->nb[1] / sizeof(float));
+        problem.v.batch  = int64_t(v->nb[3] / sizeof(float));
+        problem.out      = static_cast<float*>(dst->data);
+        problem.head_dim = int(q->ne[0]);
+        problem.lq       = int(q->ne[2]);
+        problem.lk       = int(k->ne[2]);
+        problem.hq       = int(q->ne[1]);
+        problem.hk       = int(k->ne[1]);
+        problem.batch    = int(q->ne[3]);
+        problem.scale    = params.scale;
+        problem.v_scale  = params.v_scale;
+        problem.rope.enabled        = true;
+        problem.rope.q_src          = static_cast<const float*>(q->data);
+        problem.rope.k_src          = static_cast<const float*>(k->data);
+        problem.rope.q_w            = static_cast<const float*>(qw->data);
+        problem.rope.k_w            = static_cast<const float*>(kw->data);
+        problem.rope.pe             = static_cast<const float*>(pe->data);
+        problem.rope.q_head_stride  = int64_t(q->nb[1] / sizeof(float));
+        problem.rope.q_token_stride = int64_t(q->nb[2] / sizeof(float));
+        problem.rope.q_batch_stride = int64_t(q->nb[3] / sizeof(float));
+        problem.rope.k_head_stride  = int64_t(k->nb[1] / sizeof(float));
+        problem.rope.k_token_stride = int64_t(k->nb[2] / sizeof(float));
+        problem.rope.k_batch_stride = int64_t(k->nb[3] / sizeof(float));
+        problem.rope.rot_half       = int(pe->ne[2]);
+        problem.rope.eps_q          = params.eps_q;
+        problem.rope.eps_k          = params.eps_k;
+        return problem;
+    }
+
+    static ggml_status sage_rope_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void* user_data) {
+        SDSageRopeAttentionParams params;
+        if (!sd_ggml_sage_rope_attn_describe(nodes[0], &params))
+            return GGML_STATUS_FAILED;
+        const auto kernel = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
+        *workspace        = sage::Workspace(sage_rope_problem(nodes[0], params), kernel).size;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status sage_rope_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void* user_data) {
+        ggml_ext_gpu_context context;
+        if (!cuda_context(execution->backend, &context))
+            return GGML_STATUS_FAILED;
+        SDSageRopeAttentionParams params;
+        if (!sd_ggml_sage_rope_attn_describe(nodes[0], &params))
+            return GGML_STATUS_FAILED;
+        const auto mode   = sage_mode(*static_cast<const SageDevice*>(user_data), params.mode);
+        const auto kernel = sage_kernel(mode);
+        auto* data        = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+        auto stream       = static_cast<cudaStream_t>(context.stream);
+        auto* convrot_out = count == 3 ? static_cast<int8_t*>(nodes[2]->data) : nullptr;
+        if (!sage::launch(stream, sage_rope_problem(nodes[0], params), kernel, false, data, convrot_out))
+            return GGML_STATUS_FAILED;
+        return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    static int sage_rope_convrot_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+        static const bool disabled = [] {
+            const char* v = std::getenv("GGML_CUDA_DISABLE_FUSION");
+            return v && std::atoi(v) != 0;
+        }();
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (disabled || first + 2 >= ggml_graph_n_nodes(g))
+            return 0;
+        const auto* attn    = ggml_graph_node(g, first);
+        const auto* reshape = ggml_graph_node(g, first + 1);
+        const auto* quant   = ggml_graph_node(g, first + 2);
+        if (!sage_rope_supports(device, attn, user_data))
+            return 0;
+        const auto& dev = *static_cast<const SageDevice*>(user_data);
+        const auto* q   = attn->src[0];
+        if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != attn || reshape->view_offs != 0 ||
+            !ggml_is_contiguous(reshape) || reshape->ne[0] != int64_t(128) * q->ne[1] ||
+            ggml_nelements(reshape) != ggml_nelements(attn))
+            return 0;
+        int group = 0;
+        if (!sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != reshape)
+            return 0;
+        const int64_t k    = reshape->ne[0];
+        const int64_t rows = ggml_nrows(reshape);
+        if (k <= 0 || k % 256 != 0 || rows <= 0 || rows > INT_MAX ||
+            size_t(k) * sizeof(float) + 256 > dev.shared_memory)
+            return 0;
+        return 3;
+    }
+
     static ggml_status sage_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void* user_data) {
         ggml_ext_gpu_context context;
         if (!cuda_context(execution->backend, &context))
@@ -191,7 +366,7 @@ namespace sd_cuda {
         // PTX compiled for an older target retains that target's instruction guards after JIT.
         static std::map<int, SageDevice> devices;
         auto& data                = devices[info.device];
-        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion), fp4};
+        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion), fp4, properties.sharedMemPerBlockOptin};
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.sage_attn.cuda.v3";
@@ -204,6 +379,32 @@ namespace sd_cuda {
         desc.execute              = sage_execute;
         desc.user_data            = &data;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        desc.name     = "sd.sage_attn_convrot.cuda.v1";
+        desc.priority = 200;
+        desc.supports = nullptr;
+        desc.match    = sage_convrot_match;
+        desc.execute  = sage_convrot_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        ggml_ext_kernel_desc rope_desc = {};
+        rope_desc.abi_version          = GGML_EXT_ABI_VERSION;
+        rope_desc.name                 = "sd.sage_rope_attn.cuda.v1";
+        rope_desc.op                   = GGML_OP_CUSTOM;
+        rope_desc.custom_op            = sd_ggml_sage_rope_attn_op();
+        rope_desc.priority             = 100;
+        rope_desc.supports             = sage_rope_supports;
+        rope_desc.prepare              = sage_rope_prepare;
+        rope_desc.destroy              = sage_destroy;
+        rope_desc.execute              = sage_rope_execute;
+        rope_desc.user_data            = &data;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &rope_desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        rope_desc.name     = "sd.sage_rope_attn_convrot.cuda.v1";
+        rope_desc.priority = 200;
+        rope_desc.supports = nullptr;
+        rope_desc.match    = sage_rope_convrot_match;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &rope_desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 
         ggml_ext_kernel_desc classes = {};
         classes.abi_version          = GGML_EXT_ABI_VERSION;

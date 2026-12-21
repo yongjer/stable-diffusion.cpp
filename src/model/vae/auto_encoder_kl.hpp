@@ -40,13 +40,11 @@ public:
         auto conv2 = std::dynamic_pointer_cast<Conv2d>(blocks["conv2"]);
 
         auto h = x;
-        h      = norm1->forward(ctx, h);
-        h      = ggml_silu_inplace(ctx->ggml_ctx, h);  // swish
+        h      = norm1->forward(ctx, h, true);
         h      = conv1->forward(ctx, h);
         // return h;
 
-        h = norm2->forward(ctx, h);
-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // swish
+        h = norm2->forward(ctx, h, true);
         // dropout, skip for inference
         h = conv2->forward(ctx, h);
 
@@ -59,6 +57,32 @@ public:
 
         h = ggml_add(ctx->ggml_ctx, h, x);
         return h;  // [N, out_channels, h, w]
+    }
+
+    ggml_tensor* forward_nhwc_f16(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        auto norm1 = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm1"]);
+        auto conv1 = std::dynamic_pointer_cast<Conv2d>(blocks["conv1"]);
+        auto norm2 = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm2"]);
+        auto conv2 = std::dynamic_pointer_cast<Conv2d>(blocks["conv2"]);
+
+        auto* h = ggml_ext_vae_gn_nhwc_f16(ctx, x, norm1->get_weight(), norm1->get_bias(),
+                                           norm1->get_num_groups(), norm1->get_eps(), true);
+        if (!h) return nullptr;
+        h = ggml_ext_vae_conv2d_nhwc_f16(ctx, h, conv1->get_weight(), conv1->get_bias(),
+                                         conv1->get_padding().second, conv1->get_padding().first);
+        if (!h) return nullptr;
+        h = ggml_ext_vae_gn_nhwc_f16(ctx, h, norm2->get_weight(), norm2->get_bias(),
+                                     norm2->get_num_groups(), norm2->get_eps(), true);
+        if (!h) return nullptr;
+
+        ggml_tensor* skip = x;
+        if (out_channels != in_channels) {
+            auto nin_shortcut = std::dynamic_pointer_cast<Conv2d>(blocks["nin_shortcut"]);
+            skip              = ggml_ext_vae_conv2d_nhwc_f16(ctx, x, nin_shortcut->get_weight(), nin_shortcut->get_bias(), 0, 0);
+            if (!skip) return nullptr;
+        }
+        return ggml_ext_vae_conv2d_nhwc_f16(ctx, h, conv2->get_weight(), conv2->get_bias(),
+                                            conv2->get_padding().second, conv2->get_padding().first, skip);
     }
 };
 
@@ -158,6 +182,33 @@ public:
 
         h_ = ggml_add(ctx->ggml_ctx, h_, x);
         return h_;
+    }
+
+    bool uses_linear() const {
+        return use_linear;
+    }
+
+    ggml_tensor* forward_nhwc_f16(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        if (use_linear)
+            return nullptr;
+        auto norm     = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm"]);
+        auto q_proj   = std::dynamic_pointer_cast<Conv2d>(blocks["q"]);
+        auto k_proj   = std::dynamic_pointer_cast<Conv2d>(blocks["k"]);
+        auto v_proj   = std::dynamic_pointer_cast<Conv2d>(blocks["v"]);
+        auto proj_out = std::dynamic_pointer_cast<Conv2d>(blocks["proj_out"]);
+        if (!norm || !q_proj || !k_proj || !v_proj || !proj_out)
+            return nullptr;
+
+        auto* h_ = ggml_ext_vae_gn_nhwc_f16(ctx, x, norm->get_weight(), norm->get_bias(),
+                                            norm->get_num_groups(), norm->get_eps(), false);
+        if (!h_) return nullptr;
+        auto* q = ggml_ext_vae_conv2d_nhwc_f16(ctx, h_, q_proj->get_weight(), q_proj->get_bias(), 0, 0);
+        auto* k = ggml_ext_vae_conv2d_nhwc_f16(ctx, h_, k_proj->get_weight(), k_proj->get_bias(), 0, 0);
+        auto* v = ggml_ext_vae_conv2d_nhwc_f16(ctx, h_, v_proj->get_weight(), v_proj->get_bias(), 0, 0);
+        if (!q || !k || !v) return nullptr;
+        h_ = ggml_ext_vae_attn_nhwc_f16(ctx, q, k, v);
+        if (!h_) return nullptr;
+        return ggml_ext_vae_conv2d_nhwc_f16(ctx, h_, proj_out->get_weight(), proj_out->get_bias(), 0, 0, x);
     }
 };
 
@@ -360,8 +411,7 @@ public:
         // sd::ggml_graph_cut::mark_graph_cut(h, "vae.encoder.mid", "h");
 
         // end
-        h = norm_out->forward(ctx, h);
-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // nonlinearity/swish
+        h = norm_out->forward(ctx, h, true);
         h = conv_out->forward(ctx, h);            // [N, z_channels*2, h, w]
         return h;
     }
@@ -443,8 +493,67 @@ public:
         blocks["conv_out"] = get_conv_out(block_in, out_ch, {3, 3}, {1, 1}, {1, 1});
     }
 
+    ggml_tensor* forward_nhwc_f16(GGMLRunnerContext* ctx, ggml_tensor* z) {
+        auto conv_in     = std::dynamic_pointer_cast<Conv2d>(blocks["conv_in"]);
+        auto mid_block_1 = std::dynamic_pointer_cast<ResnetBlock>(blocks["mid.block_1"]);
+        auto mid_attn_1  = std::dynamic_pointer_cast<AttnBlock>(blocks["mid.attn_1"]);
+        auto mid_block_2 = std::dynamic_pointer_cast<ResnetBlock>(blocks["mid.block_2"]);
+        auto norm_out    = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm_out"]);
+        auto conv_out    = std::dynamic_pointer_cast<Conv2d>(blocks["conv_out"]);
+        if (!conv_in || !mid_block_1 || !mid_attn_1 || !mid_block_2 || !norm_out || !conv_out || mid_attn_1->uses_linear())
+            return nullptr;
+
+        auto* h = ggml_ext_vae_nchw_to_nhwc_f16(ctx, z);
+        if (!h) return nullptr;
+        h = ggml_ext_vae_conv2d_nhwc_f16(ctx, h, conv_in->get_weight(), conv_in->get_bias(),
+                                         conv_in->get_padding().second, conv_in->get_padding().first);
+        if (!h) return nullptr;
+        h = mid_block_1->forward_nhwc_f16(ctx, h);
+        if (!h) return nullptr;
+        h = mid_attn_1->forward_nhwc_f16(ctx, h);
+        if (!h) return nullptr;
+        h = mid_block_2->forward_nhwc_f16(ctx, h);
+        if (!h) return nullptr;
+
+        int num_resolutions = static_cast<int>(ch_mult.size());
+        for (int i = num_resolutions - 1; i >= 0; i--) {
+            for (int j = 0; j < num_res_blocks + 1; j++) {
+                std::string name = "up." + std::to_string(i) + ".block." + std::to_string(j);
+                auto up_block    = std::dynamic_pointer_cast<ResnetBlock>(blocks[name]);
+                h                = up_block->forward_nhwc_f16(ctx, h);
+                if (!h) return nullptr;
+            }
+            if (i != 0) {
+                std::string name = "up." + std::to_string(i) + ".upsample";
+                auto up_sample   = std::dynamic_pointer_cast<UpSampleBlock>(blocks[name]);
+                auto up_conv     = up_sample->get_conv();
+                h                = ggml_ext_vae_upsample2x_nhwc_f16(ctx, h);
+                if (!h) return nullptr;
+                h = ggml_ext_vae_conv2d_nhwc_f16(ctx, h, up_conv->get_weight(), up_conv->get_bias(),
+                                                 up_conv->get_padding().second, up_conv->get_padding().first);
+                if (!h) return nullptr;
+            }
+        }
+
+        h = ggml_ext_vae_gn_nhwc_f16(ctx, h, norm_out->get_weight(), norm_out->get_bias(),
+                                     norm_out->get_num_groups(), norm_out->get_eps(), true);
+        if (!h) return nullptr;
+        h = ggml_ext_vae_conv2d_nhwc_f16(ctx, h, conv_out->get_weight(), conv_out->get_bias(),
+                                         conv_out->get_padding().second, conv_out->get_padding().first);
+        if (!h) return nullptr;
+        return ggml_ext_vae_nhwc_f16_to_nchw_f32(ctx, h, out_ch);
+    }
+
     virtual ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* z) {
         // z: [N, z_channels, h, w]
+#ifndef SD_USE_UPSTREAM_GGML
+        if (!video_decoder && !ctx->weight_adapter && !ctx->circular_x_enabled && !ctx->circular_y_enabled &&
+            ctx->conv_scale <= 0.f && z->ne[2] % 8 == 0 && ch % 32 == 0) {
+            if (auto* nhwc_out = forward_nhwc_f16(ctx, z)) {
+                return nhwc_out;
+            }
+        }
+#endif
         // alpha is always 0
         // merge_strategy is always learned
         // time_mode is always conv-only, so we need to replace conv_out_op/resnet_op to AE3DConv/VideoResBlock
@@ -487,8 +596,7 @@ public:
             }
         }
 
-        h = norm_out->forward(ctx, h);
-        h = ggml_silu_inplace(ctx->ggml_ctx, h);  // nonlinearity/swish
+        h = norm_out->forward(ctx, h, true);
         h = conv_out->forward(ctx, h);            // [N, out_ch, h*8, w*8]
         return h;
     }

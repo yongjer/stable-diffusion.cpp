@@ -83,6 +83,7 @@ namespace SD_CUDA_NAMESPACE {
             __shared__ float maxima[32];
             const float* src_row = src + row * k;
             int8_t* dst_row      = dst + row * dst_stride;
+            float local_max = 0.0f;
             {
                 const int lane = tid % 32;
                 for (int64_t group = tid / 32; group < k / group_size; group += blockDim.x / 32) {
@@ -120,15 +121,12 @@ namespace SD_CUDA_NAMESPACE {
                         const float a = v[j], b = v[j + 2], c = v[j + 4], d = v[j + 6];
 #pragma unroll
                         for (int t = 0; t < 4; ++t) {
-                            values[group * group_size + (j + 2 * t) * 32 + lane] = convrot_h4_cuda(a, b, c, d, t);
+                            const float rot = convrot_h4_cuda(a, b, c, d, t);
+                            values[group * group_size + (j + 2 * t) * 32 + lane] = rot;
+                            local_max                                            = fmaxf(local_max, fabsf(rot));
                         }
                     }
                 }
-                __syncthreads();
-            }
-            float local_max = 0.0f;
-            for (int64_t i = tid; i < k; i += blockDim.x) {
-                local_max = fmaxf(local_max, fabsf(values[i]));
             }
             local_max      = warp_reduce_max<32>(local_max);
             const int lane = tid & 31;
@@ -1042,8 +1040,8 @@ namespace SD_CUDA_NAMESPACE {
                         configured[p.device.device] = true;
                     }
                 }
-                int threads = p.k <= 1024 ? 128 : p.k <= 8192 ? 256
-                                                              : 1024;
+                // Keep 256 threads for large K (e.g. 10240) so two CTAs stay resident per SM on Ada.
+                int threads = p.k <= 1024 ? 128 : 256;
                 quantize_convrot<<<unsigned(p.rows), threads, shared, stream>>>(src, dst, scales, p.k, p.rows, p.k);
             } else {
                 const int64_t groups = p.k / 256, total_groups = p.rows * groups;

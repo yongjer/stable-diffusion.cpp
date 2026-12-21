@@ -733,6 +733,38 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
     }
     return out;  // [N, L_q, n_head, d_head]
 }
+
+ggml_tensor* ggml_ext_sage_rope_attn(GGMLRunnerContext* runner_ctx,
+                                     ggml_tensor* q,
+                                     ggml_tensor* k,
+                                     ggml_tensor* v,
+                                     ggml_tensor* q_w,
+                                     ggml_tensor* k_w,
+                                     ggml_tensor* pe,
+                                     float eps_q,
+                                     float eps_k,
+                                     bool interleaved,
+                                     SDAttentionType attn_type,
+                                     float kv_scale) {
+    if (!runner_ctx || !runner_ctx->backend || !q || !k || !v || !q_w || !k_w || !pe)
+        return nullptr;
+    if (attn_type != SDAttentionType::SAGE && attn_type != SDAttentionType::SAGE2 &&
+        attn_type != SDAttentionType::SAGE2_PLUS_PLUS)
+        return nullptr;
+    if (runner_ctx->attn_scale > 0.f)
+        kv_scale = runner_ctx->attn_scale;
+    auto ctx                              = runner_ctx->ggml_ctx;
+    q_w                                   = ggml_ext_cont(runner_ctx, q_w);
+    k_w                                   = ggml_ext_cont(runner_ctx, k_w);
+    pe                                    = ggml_ext_cont(runner_ctx, pe);
+    const float scale                     = 1.0f / std::sqrt(float(q->ne[0]));
+    SDSageRopeAttentionParams params      = {scale, sd_sage_attn_mode(attn_type), kv_scale, eps_q, eps_k, interleaved ? 1 : 0};
+    ggml_tensor* inputs[6]                = {q, k, v, q_w, k_w, pe};
+    auto* out                             = ggml_ext_op_create(ctx, sd_ggml_sage_rope_attn_op(), inputs, 6, &params);
+    if (!out || !ggml_backend_supports_op(runner_ctx->backend, out))
+        return nullptr;
+    return ggml_reshape_3d(ctx, out, q->ne[0] * q->ne[1], q->ne[2], q->ne[3]);
+}
 #endif
 
 ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
@@ -1064,8 +1096,21 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* w,
                                  ggml_tensor* b,
                                  int num_groups,
-                                 float eps) {
+                                 float eps,
+                                 bool silu) {
     auto ctx = runner_ctx->ggml_ctx;
+#ifndef SD_USE_UPSTREAM_GGML
+    if (w != nullptr && b != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        runner_ctx->backend != nullptr && ggml_n_dims(x) >= 3) {
+        const SDVAEGroupNormParams params = {num_groups, eps, silu ? 1 : 0};
+        ggml_tensor* inputs[]             = {x, w, b};
+        if (auto* fused = ggml_ext_op_create(ctx, sd_ggml_vae_group_norm_op(), inputs, 3, &params)) {
+            if (ggml_backend_supports_op(runner_ctx->backend, fused)) {
+                return fused;
+            }
+        }
+    }
+#endif
     if (ggml_n_dims(x) >= 3 && w != nullptr && b != nullptr) {
         w = ggml_reshape_4d(ctx, w, 1, 1, w->ne[0], 1);
         b = ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1);
@@ -1076,7 +1121,128 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
         x = ggml_mul_inplace(ctx, x, w);
         x = ggml_add_inplace(ctx, x, b);
     }
+    if (silu) {
+        x = ggml_silu_inplace(ctx, x);
+    }
     return x;
+}
+
+ggml_tensor* ggml_ext_vae_nchw_to_nhwc_f16(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !x)
+        return nullptr;
+    x         = ggml_ext_cont(runner_ctx, x);
+    auto* out = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_nchw_to_nhwc_f16_op(), &x, 1, nullptr);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(x);
+    return nullptr;
+#endif
+}
+
+ggml_tensor* ggml_ext_vae_nhwc_f16_to_nchw_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int32_t out_channels) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !x)
+        return nullptr;
+    auto* out = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_nhwc_f16_to_nchw_f32_op(), &x, 1, &out_channels);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(x);
+    GGML_UNUSED(out_channels);
+    return nullptr;
+#endif
+}
+
+ggml_tensor* ggml_ext_vae_upsample2x_nhwc_f16(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !x)
+        return nullptr;
+    auto* out = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_upsample2x_nhwc_f16_op(), &x, 1, nullptr);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(x);
+    return nullptr;
+#endif
+}
+
+ggml_tensor* ggml_ext_vae_gn_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* w,
+                                      ggml_tensor* b,
+                                      int num_groups,
+                                      float eps,
+                                      bool silu) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !x || !w || !b)
+        return nullptr;
+    SDVAEGroupNormParams params = {num_groups, eps, silu ? 1 : 0};
+    ggml_tensor* inputs[3]      = {x, w, b};
+    auto* out                   = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_gn_nhwc_f16_op(), inputs, 3, &params);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(x);
+    GGML_UNUSED(w);
+    GGML_UNUSED(b);
+    GGML_UNUSED(num_groups);
+    GGML_UNUSED(eps);
+    GGML_UNUSED(silu);
+    return nullptr;
+#endif
+}
+
+ggml_tensor* ggml_ext_vae_conv2d_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                          ggml_tensor* x,
+                                          ggml_tensor* w,
+                                          ggml_tensor* b,
+                                          int pad_w,
+                                          int pad_h,
+                                          ggml_tensor* residual,
+                                          int32_t pad_out_c) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !x || !w || !b)
+        return nullptr;
+    if (pad_out_c <= 0) {
+        pad_out_c = int32_t((w->ne[3] + 7) / 8 * 8);
+    }
+    SDVAEConv2dNHWCParams params = {pad_w, pad_h, pad_out_c};
+    ggml_tensor* inputs[4]       = {x, w, b, residual};
+    auto* out                    = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_conv2d_nhwc_f16_op(),
+                                                      inputs, residual ? 4 : 3, &params);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(x);
+    GGML_UNUSED(w);
+    GGML_UNUSED(b);
+    GGML_UNUSED(pad_w);
+    GGML_UNUSED(pad_h);
+    GGML_UNUSED(residual);
+    GGML_UNUSED(pad_out_c);
+    return nullptr;
+#endif
+}
+
+ggml_tensor* ggml_ext_vae_attn_nhwc_f16(GGMLRunnerContext* runner_ctx,
+                                        ggml_tensor* q,
+                                        ggml_tensor* k,
+                                        ggml_tensor* v) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (!runner_ctx || !runner_ctx->backend || !q || !k || !v)
+        return nullptr;
+    ggml_tensor* inputs[3] = {q, k, v};
+    auto* out              = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_vae_attn_nhwc_f16_op(), inputs, 3, nullptr);
+    return out && ggml_backend_supports_op(runner_ctx->backend, out) ? out : nullptr;
+#else
+    GGML_UNUSED(runner_ctx);
+    GGML_UNUSED(q);
+    GGML_UNUSED(k);
+    GGML_UNUSED(v);
+    return nullptr;
+#endif
 }
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,
@@ -1120,10 +1286,15 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
         return nullptr;
     const auto* logical = x;
     if (x->type == GGML_TYPE_I8 && !xs) {
-        int packed_group;
-        if (!sd_ggml_convrot_describe(x, &packed_group) || packed_group != group)
+        int packed_group = 0;
+        SDRMSAffineConvrotParams rac = {};
+        if (sd_ggml_convrot_describe(x, &packed_group) && packed_group == group) {
+            logical = x->src[0];
+        } else if (x->view_src && sd_ggml_rms_affine_convrot_describe(x->view_src, &rac) && rac.group == group) {
+            logical = x->view_src->src[0];
+        } else {
             return nullptr;
-        logical = x->src[0];
+        }
     }
     SDI8Attributes attr    = {{logical->ne[1], logical->ne[2], logical->ne[3]}, group, logical != x ? SD_I8_PACKED : 0};
     ggml_tensor* inputs[7] = {w, x};
@@ -1161,6 +1332,52 @@ ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_te
         runner_ctx->int8_convrot_cache.emplace(key, result);
     }
     return result;
+}
+
+SDRMSAffineConvrotResult ggml_ext_rms_affine_convrot(GGMLRunnerContext* runner_ctx,
+                                                     ggml_tensor* out,
+                                                     ggml_tensor* residual,
+                                                     ggml_tensor* w_post,
+                                                     ggml_tensor* gate,
+                                                     ggml_tensor* w_pre,
+                                                     ggml_tensor* mod_scale,
+                                                     float eps_post,
+                                                     float eps_pre,
+                                                     int group,
+                                                     bool tanh_gate) {
+    SDRMSAffineConvrotResult res;
+    if (!runner_ctx || !runner_ctx->backend || !out || !residual || !w_post || !gate || !w_pre || !mod_scale)
+        return res;
+    auto ctx                  = runner_ctx->ggml_ctx;
+    out                       = ggml_ext_cont(runner_ctx, out);
+    residual                  = ggml_ext_cont(runner_ctx, residual);
+    w_post                    = ggml_ext_cont(runner_ctx, w_post);
+    gate                      = ggml_ext_cont(runner_ctx, gate);
+    w_pre                     = ggml_ext_cont(runner_ctx, w_pre);
+    mod_scale                 = ggml_ext_cont(runner_ctx, mod_scale);
+    SDRMSAffineConvrotParams params = {eps_post, eps_pre, group, tanh_gate ? 1 : 0};
+    ggml_tensor* inputs[6]          = {out, residual, w_post, gate, w_pre, mod_scale};
+    auto* packed                    = ggml_ext_op_create(ctx, sd_ggml_rms_affine_convrot_op(), inputs, 6, &params);
+    if (!packed || !ggml_backend_supports_op(runner_ctx->backend, packed))
+        return res;
+    const int64_t k      = out->ne[0];
+    const int64_t rows   = ggml_nrows(out);
+    const int64_t height = packed->ne[1] - 4 * rows;
+    const size_t x_bytes = size_t(4) * size_t(rows) * size_t(k);
+    // Reinterpret the prefix [0, x_bytes) as contiguous F32 matching `out`'s shape.
+    auto* x_new   = ggml_view_4d(ctx, packed, k * 4, out->ne[1], out->ne[2], out->ne[3],
+                                 size_t(k) * 4, size_t(k) * 4 * size_t(out->ne[1]),
+                                 size_t(k) * 4 * size_t(out->ne[1]) * size_t(out->ne[2]), 0);
+    x_new->type   = GGML_TYPE_F32;
+    x_new->ne[0]  = k;
+    x_new->nb[0]  = sizeof(float);
+    x_new->nb[1]  = sizeof(float) * size_t(k);
+    x_new->nb[2]  = x_new->nb[1] * size_t(out->ne[1]);
+    x_new->nb[3]  = x_new->nb[2] * size_t(out->ne[2]);
+    auto* x_q     = ggml_view_2d(ctx, packed, k, height, size_t(k), x_bytes);
+    res.x_new     = x_new;
+    res.x_q       = x_q;
+    return res;
 }
 
 ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,

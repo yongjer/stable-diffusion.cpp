@@ -21,6 +21,7 @@ namespace SD_CUDA_NAMESPACE {
     void register_vae_pad(ggml_backend_dev_t device);
     void register_vae_frame_norm(ggml_backend_dev_t device);
     void register_vae_channel_norm(ggml_backend_dev_t device);
+    void register_vae_group_norm(ggml_backend_dev_t device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
     void register_swiglu_f16(ggml_backend_dev_t device);
 #endif
@@ -32,6 +33,9 @@ namespace SD_CUDA_NAMESPACE {
     void register_lora(ggml_backend_dev_t device);
     void register_sage_attention(ggml_backend_dev_t device);
     void register_sol_attention(ggml_backend_dev_t device);
+#ifdef SD_CUDA_VAE_CUTLASS
+    void register_vae_nhwc(ggml_backend_dev_t device);
+#endif
 #endif
 
     void register_extensions(ggml_backend_dev_t device) {
@@ -50,6 +54,7 @@ namespace SD_CUDA_NAMESPACE {
         register_vae_pad(device);
         register_vae_frame_norm(device);
         register_vae_channel_norm(device);
+        register_vae_group_norm(device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
         register_swiglu_f16(device);
 #endif
@@ -61,6 +66,9 @@ namespace SD_CUDA_NAMESPACE {
         register_lora(device);
         register_sage_attention(device);
         register_sol_attention(device);
+#ifdef SD_CUDA_VAE_CUTLASS
+        register_vae_nhwc(device);
+#endif
 #endif
 #ifdef SD_CUDA_CUTE_ATTENTION
         sd_ggml_register_cuda_i8_projection(device);

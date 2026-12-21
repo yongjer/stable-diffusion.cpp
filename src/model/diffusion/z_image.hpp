@@ -161,6 +161,18 @@ namespace ZImage {
             }
         }
 
+        bool has_convrot_i8(int group = 256) const {
+            if (split_qkv) {
+                return false;
+            }
+            auto it = blocks.find("qkv");
+            if (it == blocks.end()) {
+                return false;
+            }
+            auto qkv = std::dynamic_pointer_cast<Linear>(it->second);
+            return qkv && qkv->has_convrot_i8(group);
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* pe,
@@ -240,6 +252,17 @@ namespace ZImage {
                 auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
                 auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
 
+#ifndef SD_USE_UPSTREAM_GGML
+                if (mask == nullptr && !ctx->weight_adapter && q_norm->has_affine() && k_norm->has_affine()) {
+                    auto fused = ggml_ext_sage_rope_attn(ctx, q, k, v,
+                                                         q_norm->get_weight(), k_norm->get_weight(), pe,
+                                                         q_norm->get_eps(), k_norm->get_eps(),
+                                                         true, ctx->attn_type, 1.f / 128.f);
+                    if (fused) {
+                        return out_proj->forward(ctx, fused);
+                    }
+                }
+#endif
                 q = q_norm->forward(ctx, q);
                 k = k_norm->forward(ctx, k);
             }
@@ -272,12 +295,23 @@ namespace ZImage {
             blocks["w3"] = std::make_shared<Linear>(dim, hidden_dim, false);
         }
 
+        bool has_convrot_i8(int group = 256) const {
+            auto w1 = std::dynamic_pointer_cast<Linear>(blocks.at("w1"));
+            auto w3 = std::dynamic_pointer_cast<Linear>(blocks.at("w3"));
+            return w1 && w3 && w1->has_convrot_i8(group) && w3->has_convrot_i8(group);
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto w1 = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
             auto w2 = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
             auto w3 = std::dynamic_pointer_cast<Linear>(blocks["w3"]);
 
             w2->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
+            if (w2->has_i8_weight()) {
+                // INT8 tensorwise/convrot scales each activation row dynamically and accumulates
+                // in INT32, so the K-quant 1/128 scale workaround is redundant.
+                w2->set_scale(1.f);
+            }
 
             auto x1 = w1->forward(ctx, x);
             auto x3 = w3->forward(ctx, x);
@@ -330,11 +364,36 @@ namespace ZImage {
             }
         }
 
+        bool can_prequant_attention(int group = 256) const {
+            if (!modulation) {
+                return false;
+            }
+            auto attn = std::dynamic_pointer_cast<JointAttention>(blocks.at("attention"));
+            auto norm = std::dynamic_pointer_cast<RMSNorm>(blocks.at("attention_norm1"));
+            return attn && attn->has_convrot_i8(group) && norm && norm->has_affine();
+        }
+
+        std::shared_ptr<RMSNorm> get_attention_norm1() const {
+            return std::dynamic_pointer_cast<RMSNorm>(blocks.at("attention_norm1"));
+        }
+
+        std::vector<ggml_tensor*> compute_modulation(GGMLRunnerContext* ctx, ggml_tensor* adaln_input) {
+            GGML_ASSERT(modulation && adaln_input != nullptr);
+            auto adaLN_modulation_0 = std::dynamic_pointer_cast<Linear>(blocks["adaLN_modulation.0"]);
+            auto m                  = adaLN_modulation_0->forward(ctx, adaln_input);  // [N, 4 * hidden_size]
+            return ggml_ext_chunk(ctx, m, 4, 0);
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* pe,
-                             ggml_tensor* mask        = nullptr,
-                             ggml_tensor* adaln_input = nullptr) {
+                             ggml_tensor* mask                                 = nullptr,
+                             ggml_tensor* adaln_input                          = nullptr,
+                             ggml_tensor* prequant_attn_x                      = nullptr,
+                             const std::vector<ggml_tensor*>* precomputed_mods = nullptr,
+                             std::shared_ptr<RMSNorm> next_attn_norm1          = nullptr,
+                             ggml_tensor* next_scale_msa                       = nullptr,
+                             ggml_tensor** out_next_attn_xq                    = nullptr) {
             auto attention       = std::dynamic_pointer_cast<JointAttention>(blocks["attention"]);
             auto feed_forward    = std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"]);
             auto attention_norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm1"]);
@@ -342,30 +401,69 @@ namespace ZImage {
             auto attention_norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm2"]);
             auto ffn_norm2       = std::dynamic_pointer_cast<RMSNorm>(blocks["ffn_norm2"]);
 
+            if (out_next_attn_xq) {
+                *out_next_attn_xq = nullptr;
+            }
+
             if (modulation) {
                 GGML_ASSERT(adaln_input != nullptr);
-                auto adaLN_modulation_0 = std::dynamic_pointer_cast<Linear>(blocks["adaLN_modulation.0"]);
+                std::vector<ggml_tensor*> local_mods;
+                const auto& mods = precomputed_mods ? *precomputed_mods : (local_mods = compute_modulation(ctx, adaln_input));
+                auto scale_msa   = mods[0];
+                auto gate_msa    = mods[1];
+                auto scale_mlp   = mods[2];
+                auto gate_mlp    = mods[3];
 
-                auto m         = adaLN_modulation_0->forward(ctx, adaln_input);  // [N, 4 * hidden_size]
-                auto mods      = ggml_ext_chunk(ctx, m, 4, 0);
-                auto scale_msa = mods[0];
-                auto gate_msa  = mods[1];
-                auto scale_mlp = mods[2];
-                auto gate_mlp  = mods[3];
+                auto residual        = x;
+                ggml_tensor* attn_in = prequant_attn_x ? prequant_attn_x : modulate(ctx, attention_norm1->forward(ctx, x), scale_msa);
+                x                    = attention->forward(ctx, attn_in, pe, mask);
 
-                auto residual = x;
-                x             = modulate(ctx, attention_norm1->forward(ctx, x), scale_msa);
-                x             = attention->forward(ctx, x, pe, mask);
-                x             = attention_norm2->forward(ctx, x);
-                x             = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_msa));
-                x             = ggml_add(ctx->ggml_ctx, x, residual);
+                ggml_tensor* ffn_in = nullptr;
+#ifndef SD_USE_UPSTREAM_GGML
+                if (!ctx->weight_adapter && attention_norm2->has_affine() && ffn_norm1->has_affine() &&
+                    feed_forward->has_convrot_i8(256) && x->ne[2] == 1 && x->ne[3] == 1) {
+                    auto fused = ggml_ext_rms_affine_convrot(ctx, x, residual,
+                                                             attention_norm2->get_weight(), gate_msa,
+                                                             ffn_norm1->get_weight(), scale_mlp,
+                                                             attention_norm2->get_eps(), ffn_norm1->get_eps(),
+                                                             256, true);
+                    if (fused.x_new && fused.x_q) {
+                        x      = fused.x_new;
+                        ffn_in = fused.x_q;
+                    }
+                }
+#endif
+                if (!ffn_in) {
+                    x      = attention_norm2->forward(ctx, x);
+                    x      = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_msa));
+                    x      = ggml_add(ctx->ggml_ctx, x, residual);
+                    ffn_in = modulate(ctx, ffn_norm1->forward(ctx, x), scale_mlp);
+                }
 
                 residual = x;
-                x        = modulate(ctx, ffn_norm1->forward(ctx, x), scale_mlp);
-                x        = feed_forward->forward(ctx, x);
-                x        = ffn_norm2->forward(ctx, x);
-                x        = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_mlp));
-                x        = ggml_add(ctx->ggml_ctx, x, residual);
+                x        = feed_forward->forward(ctx, ffn_in);
+
+                bool fused_next = false;
+#ifndef SD_USE_UPSTREAM_GGML
+                if (!ctx->weight_adapter && out_next_attn_xq && next_attn_norm1 && next_scale_msa &&
+                    ffn_norm2->has_affine() && next_attn_norm1->has_affine() && x->ne[2] == 1 && x->ne[3] == 1) {
+                    auto fused = ggml_ext_rms_affine_convrot(ctx, x, residual,
+                                                             ffn_norm2->get_weight(), gate_mlp,
+                                                             next_attn_norm1->get_weight(), next_scale_msa,
+                                                             ffn_norm2->get_eps(), next_attn_norm1->get_eps(),
+                                                             256, true);
+                    if (fused.x_new && fused.x_q) {
+                        x                 = fused.x_new;
+                        *out_next_attn_xq = fused.x_q;
+                        fused_next        = true;
+                    }
+                }
+#endif
+                if (!fused_next) {
+                    x = ffn_norm2->forward(ctx, x);
+                    x = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_mlp));
+                    x = ggml_add(ctx->ggml_ctx, x, residual);
+                }
             } else {
                 GGML_ASSERT(adaln_input == nullptr);
 
@@ -895,11 +993,30 @@ namespace ZImage {
                 sd::ggml_graph_cut::mark_graph_cut(txt, "z_image.context_refiner." + std::to_string(i), "txt");
             }
 
-            for (int i = 0; i < config.num_refiner_layers; i++) {
-                auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["noise_refiner." + std::to_string(i)]);
-
-                img = block->forward(ctx, img, img_pe, nullptr, t_emb);
-                sd::ggml_graph_cut::mark_graph_cut(img, "z_image.noise_refiner." + std::to_string(i), "img");
+            {
+                ggml_tensor* next_xq = nullptr;
+                std::vector<ggml_tensor*> cur_mods;
+                for (int i = 0; i < config.num_refiner_layers; i++) {
+                    auto block      = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["noise_refiner." + std::to_string(i)]);
+                    auto next_block = (i + 1 < config.num_refiner_layers)
+                                          ? std::dynamic_pointer_cast<JointTransformerBlock>(blocks["noise_refiner." + std::to_string(i + 1)])
+                                          : nullptr;
+                    std::vector<ggml_tensor*> next_mods;
+                    std::shared_ptr<RMSNorm> next_norm1 = nullptr;
+                    ggml_tensor* next_scale             = nullptr;
+                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(256)) {
+                        next_mods  = next_block->compute_modulation(ctx, t_emb);
+                        next_norm1 = next_block->get_attention_norm1();
+                        next_scale = next_mods[0];
+                    }
+                    ggml_tensor* out_next_xq = nullptr;
+                    img                      = block->forward(ctx, img, img_pe, nullptr, t_emb,
+                                                              next_xq, cur_mods.empty() ? nullptr : &cur_mods,
+                                                              next_norm1, next_scale, next_norm1 ? &out_next_xq : nullptr);
+                    next_xq                  = out_next_xq;
+                    cur_mods                 = next_xq ? std::move(next_mods) : std::vector<ggml_tensor*>{};
+                    sd::ggml_graph_cut::mark_graph_cut(img, "z_image.noise_refiner." + std::to_string(i), "img");
+                }
             }
 
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, hidden_size]
@@ -921,14 +1038,34 @@ namespace ZImage {
                     main_hints[j] = main_hints[j] ? ggml_add(ctx->ggml_ctx, main_hints[j], hints[j]) : hints[j];
             }
 
-            for (int i = 0; i < config.num_layers; i++) {
-                auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
-
-                txt_img = block->forward(ctx, txt_img, pe, nullptr, t_emb);
-                if (i % 2 == 0 && (i / 2) < static_cast<int>(main_hints.size())) {
-                    txt_img = ggml_add(ctx->ggml_ctx, txt_img, main_hints[i / 2]);
+            {
+                ggml_tensor* next_xq = nullptr;
+                std::vector<ggml_tensor*> cur_mods;
+                for (int i = 0; i < config.num_layers; i++) {
+                    auto block      = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
+                    bool has_hint   = (i % 2 == 0 && (i / 2) < static_cast<int>(main_hints.size()));
+                    auto next_block = (!has_hint && i + 1 < config.num_layers)
+                                          ? std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i + 1)])
+                                          : nullptr;
+                    std::vector<ggml_tensor*> next_mods;
+                    std::shared_ptr<RMSNorm> next_norm1 = nullptr;
+                    ggml_tensor* next_scale             = nullptr;
+                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(256)) {
+                        next_mods  = next_block->compute_modulation(ctx, t_emb);
+                        next_norm1 = next_block->get_attention_norm1();
+                        next_scale = next_mods[0];
+                    }
+                    ggml_tensor* out_next_xq = nullptr;
+                    txt_img                  = block->forward(ctx, txt_img, pe, nullptr, t_emb,
+                                                              next_xq, cur_mods.empty() ? nullptr : &cur_mods,
+                                                              next_norm1, next_scale, next_norm1 ? &out_next_xq : nullptr);
+                    if (has_hint) {
+                        txt_img = ggml_add(ctx->ggml_ctx, txt_img, main_hints[i / 2]);
+                    }
+                    next_xq  = has_hint ? nullptr : out_next_xq;
+                    cur_mods = next_xq ? std::move(next_mods) : std::vector<ggml_tensor*>{};
+                    sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.layers." + std::to_string(i), "txt_img");
                 }
-                sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.layers." + std::to_string(i), "txt_img");
             }
 
             txt_img = final_layer->forward(ctx, txt_img, t_emb);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, ph*pw*C]

@@ -159,6 +159,15 @@ public:
         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
     }
 
+    bool has_i8_weight() const {
+        auto it = params.find("weight");
+        return it != params.end() && it->second != nullptr && it->second->type == GGML_TYPE_I8;
+    }
+
+    bool has_convrot_i8(int group = 256) const {
+        return has_i8_weight() && !w4_convrot_kind && int8_convrot && int8_convrot_group_size == group && scale == 1.f;
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         return forward_rows(ctx, x, 0, out_features);
     }
@@ -421,6 +430,21 @@ public:
     std::string get_desc() override {
         return "Conv2d";
     }
+
+    ggml_tensor* get_weight() const {
+        auto it = params.find("weight");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    ggml_tensor* get_bias() const {
+        auto it = params.find("bias");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    std::pair<int, int> get_padding() const { return padding; }
+    std::pair<int, int> get_stride() const { return stride; }
+    std::pair<int, int> get_dilation() const { return dilation; }
+    float get_scale() const { return scale; }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
@@ -745,7 +769,7 @@ public:
           eps(eps),
           affine(affine) {}
 
-    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool silu = false) {
         ggml_tensor* w = nullptr;
         ggml_tensor* b = nullptr;
         if (affine) {
@@ -756,7 +780,29 @@ public:
                 b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
             }
         }
-        return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps);
+        return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps, silu);
+    }
+
+    ggml_tensor* get_weight() const {
+        auto it = params.find("weight");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    ggml_tensor* get_bias() const {
+        auto it = params.find("bias");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    int get_num_groups() const {
+        return num_groups;
+    }
+
+    float get_eps() const {
+        return eps;
+    }
+
+    bool has_affine() const {
+        return affine;
     }
 };
 
@@ -789,6 +835,19 @@ public:
         : hidden_size(hidden_size),
           eps(eps),
           elementwise_affine(elementwise_affine) {}
+
+    ggml_tensor* get_weight() const {
+        auto it = params.find("weight");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    float get_eps() const {
+        return eps;
+    }
+
+    bool has_affine() const {
+        return elementwise_affine;
+    }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         if (!elementwise_affine) {
