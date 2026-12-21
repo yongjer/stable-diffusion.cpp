@@ -5,6 +5,7 @@
 #include <memory>
 #include <utility>
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "core/ggml_tensor_utils.h"
 
 #include "model/common/block.hpp"
@@ -114,17 +115,32 @@ namespace WAN {
             : dim(dim) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            return forward(ctx, x, false);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool silu) {
             // x: [N*IC, ID, IH, IW], IC == dim
             // assert N == 1
+            constexpr float eps = 1e-12f;
+#ifndef SD_USE_UPSTREAM_GGML
+            if (ctx->backend) {
+                const SDVAEChannelRMSNormParams norm{eps, silu ? 1 : 0};
+                ggml_tensor* inputs[] = {ggml_ext_cont(ctx, x), params["gamma"]};
+                sd_ggml_register_extensions(ctx->backend);
+                auto fused = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_channel_rms_norm_op(), inputs, 2, &norm);
+                if (fused && ggml_backend_supports_op(ctx->backend, fused))
+                    return fused;
+            }
+#endif
 
             ggml_tensor* w = params["gamma"];
             w              = ggml_reshape_1d(ctx->ggml_ctx, w, ggml_nelements(w));
             auto h         = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));  // [ID, IH, IW, N*IC]
-            h              = ggml_rms_norm(ctx->ggml_ctx, h, 1e-12f);
+            h              = ggml_rms_norm(ctx->ggml_ctx, h, eps);
             h              = ggml_mul(ctx->ggml_ctx, h, w);
             h              = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, h, 1, 2, 3, 0));
 
-            return h;
+            return silu ? ggml_silu(ctx->ggml_ctx, h) : h;
         }
     };
 
@@ -429,9 +445,9 @@ namespace WAN {
             }
 
             for (int i = 0; i < 7; i++) {
-                if (i == 0 || i == 3) {  // RMS_norm
+                if (i == 0 || i == 3) {  // RMS_norm followed by the SiLU at i + 1
                     auto layer = std::dynamic_pointer_cast<RMS_norm>(blocks["residual." + std::to_string(i)]);
-                    x          = layer->forward(ctx, x);
+                    x          = layer->forward(ctx, x, true);
                 } else if (i == 2 || i == 6) {  // CausalConv3d
                     auto layer = std::dynamic_pointer_cast<CausalConv3d>(blocks["residual." + std::to_string(i)]);
 
@@ -456,7 +472,7 @@ namespace WAN {
                         feat_idx += 1;
                     }
                 } else if (i == 1 || i == 4) {
-                    x = ggml_silu(ctx->ggml_ctx, x);
+                    // SiLU, applied by the preceding RMS_norm
                 } else {  // i == 5
                     // nn.Dropout(), ignore
                 }
@@ -807,8 +823,7 @@ namespace WAN {
             // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.encoder.mid", "x");
 
             // head
-            x = head_0->forward(ctx, x);
-            x = ggml_silu(ctx->ggml_ctx, x);
+            x = head_0->forward(ctx, x, true);
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);
@@ -999,8 +1014,7 @@ namespace WAN {
             }
 
             // head
-            x = head_0->forward(ctx, x);
-            x = ggml_silu(ctx->ggml_ctx, x);
+            x = head_0->forward(ctx, x, true);
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);

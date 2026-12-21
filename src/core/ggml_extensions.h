@@ -38,6 +38,14 @@ struct SDVAEFrameNormParams {
 ggml_ext_op_t sd_ggml_vae_frame_norm_op();
 bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);
 
+struct SDVAEChannelRMSNormParams {
+    float eps;
+    int32_t silu;
+};
+
+ggml_ext_op_t sd_ggml_vae_channel_rms_norm_op();
+bool sd_ggml_vae_channel_rms_norm_describe(const ggml_tensor* node, SDVAEChannelRMSNormParams* params);
+
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
 

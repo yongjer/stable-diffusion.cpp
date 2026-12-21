@@ -2,7 +2,7 @@ cmake_policy(SET CMP0079 NEW)
 
 function(sd_cuda_sources VENDOR LANGUAGE)
     set(SOURCES)
-    set(OPERATORS rope int8 requantize i8_lora_merge w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm vae_tile registration)
+    set(OPERATORS rope int8 requantize i8_lora_merge w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm vae_channel_norm vae_tile registration)
     if(NOT VENDOR STREQUAL "musa")
         list(APPEND OPERATORS swiglu_f16)
     endif()
@@ -75,6 +75,7 @@ if(SD_HIPBLAS)
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/vae_tile_hip.cu" PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     # Keep the GroupNorm reductions and SiLU division consistent with ggml-hip.
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/vae_frame_norm_hip.cu" PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/vae_channel_norm_hip.cu" PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
     # LoRA merging must detect NaNs and infinities before requantization.
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/i8_lora_merge_hip.cu" PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
     target_link_libraries(${SD_CUDA_TARGET} PRIVATE hip::host roc::hipblas)

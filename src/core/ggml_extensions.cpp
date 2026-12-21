@@ -230,6 +230,45 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
     return true;
 }
 
+static bool vae_channel_rms_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 2 || !attributes)
+        return false;
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    SDVAEChannelRMSNormParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x          = inputs[0];
+    const int64_t channels = ggml_nelements(inputs[1]);
+    if (!(params.eps > 0.f) || (params.silu != 0 && params.silu != 1) || channels <= 0 || ggml_nelements(x) == 0 ||
+        x->ne[3] % channels != 0)
+        return false;
+    *out = {x->type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_channel_rms_norm_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_channel_rms_norm.v1", sizeof(SDVAEChannelRMSNormParams), vae_channel_rms_norm_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_vae_channel_rms_norm_describe(const ggml_tensor* node, SDVAEChannelRMSNormParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_vae_channel_rms_norm_op() || !ggml_is_contiguous(node) || node->src[2])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!vae_channel_rms_norm_infer(node->src, 2, attributes, &out) || node->type != out.type || !ggml_are_same_shape(node, node->src[0]))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
 static bool swiglu_bias_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
     if (count != 2)
         return false;
