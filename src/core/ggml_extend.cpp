@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -455,7 +456,15 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               bool circular_y,
                               float scale) {
     auto ctx = runner_ctx->ggml_ctx;
-    if (scale != 1.f) {
+#ifndef SD_USE_UPSTREAM_GGML
+    // The patched CUDA CONV_2D kernel reads the scale from op_params[7], applies it while
+    // converting the input to F16 and undoes it on output, avoiding two full-tensor passes. Paths that
+    // compute in F32, including the CPU kernel, ignore it.
+    const bool fused_scale = scale != 1.f && direct && sd_backend_is_cuda_family(runner_ctx->backend);
+#else
+    const bool fused_scale = false;
+#endif
+    if (scale != 1.f && !fused_scale) {
         x = ggml_ext_scale(runner_ctx, x, scale);
     }
     if (w->ne[2] != x->ne[2] && ggml_n_dims(w) == 2) {
@@ -469,11 +478,17 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
     }
 
     if (direct) {
+        if (fused_scale) {
+            x = ggml_ext_cont(runner_ctx, x);
+        }
         x = ggml_conv_2d_direct(ctx, w, x, s0, s1, p0, p1, d0, d1);
+        if (fused_scale) {
+            memcpy(&x->op_params[7], &scale, sizeof(scale));
+        }
     } else {
         x = ggml_conv_2d(ctx, w, x, s0, s1, p0, p1, d0, d1);
     }
-    if (scale != 1.f) {
+    if (scale != 1.f && !fused_scale) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
     if (b != nullptr) {
