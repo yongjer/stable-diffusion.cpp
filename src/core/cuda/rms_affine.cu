@@ -250,8 +250,18 @@ namespace SD_CUDA_NAMESPACE {
                 error = cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream);
             return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
-        template <bool tanh_gate>
-        static __global__ void rms_affine_convrot_h256(const float* __restrict__ out,
+        static __device__ __forceinline__ float4 load_float4(const float* row, int i, float) {
+            return reinterpret_cast<const float4*>(row)[i];
+        }
+        static __device__ __forceinline__ float4 load_float4(const half* row, int i, float scale) {
+            const uint2 bits = reinterpret_cast<const uint2*>(row)[i];
+            const auto* v    = reinterpret_cast<const half2*>(&bits);
+            const float2 a = __half22float2(v[0]), b = __half22float2(v[1]);
+            return make_float4(a.x * scale, a.y * scale, b.x * scale, b.y * scale);
+        }
+
+        template <bool tanh_gate, typename Input>
+        static __global__ void rms_affine_convrot_h256(const Input* __restrict__ out,
                                                        const float* __restrict__ residual,
                                                        const float* __restrict__ w_post,
                                                        const float* __restrict__ gate,
@@ -263,7 +273,8 @@ namespace SD_CUDA_NAMESPACE {
                                                        int k,
                                                        int rows,
                                                        float eps_post,
-                                                       float eps_pre) {
+                                                       float eps_pre,
+                                                       float out_scale) {
             constexpr int group_size = 256;
             const int row            = int(blockIdx.x);
             const int tid            = threadIdx.x;
@@ -276,7 +287,7 @@ namespace SD_CUDA_NAMESPACE {
             const int warp = tid >> 5;
             const int k4   = k >> 2;
 
-            const auto* out4   = reinterpret_cast<const float4*>(out + int64_t(row) * k);
+            const auto* out_row = out + int64_t(row) * k;
             const auto* res4   = reinterpret_cast<const float4*>(residual + int64_t(row) * k);
             const auto* wp4    = reinterpret_cast<const float4*>(w_post);
             const auto* g4     = reinterpret_cast<const float4*>(gate);
@@ -286,7 +297,7 @@ namespace SD_CUDA_NAMESPACE {
             // Pass 1: load `out` once into SMEM and accumulate sum-of-squares for post-norm.
             float sum_post = 0.0f;
             for (int i = tid; i < k4; i += 256) {
-                const float4 o = out4[i];
+                const float4 o = load_float4(out_row, i, out_scale);
                 smem4[i]       = o;
                 sum_post       = __fmaf_rn(o.x, o.x, sum_post);
                 sum_post       = __fmaf_rn(o.y, o.y, sum_post);
@@ -393,49 +404,42 @@ namespace SD_CUDA_NAMESPACE {
                    size_t(k) * sizeof(float) + 256 <= info.shared_memory;
         }
 
-        static ggml_status convrot_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
-            ggml_ext_gpu_context context;
-            auto* dst = nodes[0];
+        template <typename Input>
+        static ggml_status convrot_launch(CUDAStream stream, ggml_tensor* dst, const Input* out, float out_scale) {
             SDRMSAffineConvrotParams params;
-            if (!cuda_context(execution->backend, &context) || !sd_ggml_rms_affine_convrot_describe(dst, &params))
+            if (!sd_ggml_rms_affine_convrot_describe(dst, &params))
                 return GGML_STATUS_FAILED;
-            const auto* out = dst->src[0];
-            const int64_t k = out->ne[0], rows = ggml_nrows(out);
+            const int64_t k = dst->src[0]->ne[0], rows = ggml_nrows(dst->src[0]);
             const int64_t padded = (rows + 3) / 4 * 4;
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 1; i < 6; ++i) {
                 if ((reinterpret_cast<uintptr_t>(dst->src[i]->data) & 15) != 0)
                     return GGML_STATUS_FAILED;
             }
-            if ((reinterpret_cast<uintptr_t>(dst->data) & 15) != 0)
+            if (((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(dst->data)) & 15) != 0)
                 return GGML_STATUS_FAILED;
-            auto stream          = static_cast<CUDAStream>(context.stream);
-            auto* base           = static_cast<char*>(dst->data);
-            auto* x_new          = reinterpret_cast<float*>(base);
-            auto* dst_q          = reinterpret_cast<int8_t*>(base + size_t(4) * size_t(rows) * size_t(k));
-            auto* scales         = reinterpret_cast<float*>(dst_q + size_t(padded) * size_t(k));
+            auto* base   = static_cast<char*>(dst->data);
+            auto* x_new  = reinterpret_cast<float*>(base);
+            auto* dst_q  = reinterpret_cast<int8_t*>(base + size_t(4) * size_t(rows) * size_t(k));
+            auto* scales = reinterpret_cast<float*>(dst_q + size_t(padded) * size_t(k));
             if (padded > rows) {
                 if (cuda_memset_async(dst_q + size_t(rows) * size_t(k), 0, size_t(padded - rows) * size_t(k), stream) != cuda_success)
                     return GGML_STATUS_FAILED;
             }
             const size_t smem = size_t(k) * sizeof(float);
-            if (params.tanh_gate) {
-                if (smem >= (48 << 10) && cuda_set_shared_memory(rms_affine_convrot_h256<true>, int(smem)) != cuda_success)
-                    return GGML_STATUS_FAILED;
-                rms_affine_convrot_h256<true><<<unsigned(rows), 256, smem, stream>>>(
-                    static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
-                    static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
-                    static_cast<const float*>(dst->src[4]->data), static_cast<const float*>(dst->src[5]->data),
-                    x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre);
-            } else {
-                if (smem >= (48 << 10) && cuda_set_shared_memory(rms_affine_convrot_h256<false>, int(smem)) != cuda_success)
-                    return GGML_STATUS_FAILED;
-                rms_affine_convrot_h256<false><<<unsigned(rows), 256, smem, stream>>>(
-                    static_cast<const float*>(dst->src[0]->data), static_cast<const float*>(dst->src[1]->data),
-                    static_cast<const float*>(dst->src[2]->data), static_cast<const float*>(dst->src[3]->data),
-                    static_cast<const float*>(dst->src[4]->data), static_cast<const float*>(dst->src[5]->data),
-                    x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre);
-            }
+            auto kernel       = params.tanh_gate ? rms_affine_convrot_h256<true, Input> : rms_affine_convrot_h256<false, Input>;
+            if (smem >= (48 << 10) && cuda_set_shared_memory(kernel, int(smem)) != cuda_success)
+                return GGML_STATUS_FAILED;
+            auto source = [dst](int i) { return static_cast<const float*>(dst->src[i]->data); };
+            kernel<<<unsigned(rows), 256, smem, stream>>>(out, source(1), source(2), source(3), source(4), source(5),
+                                                          x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre, out_scale);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+
+        static ggml_status convrot_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context))
+                return GGML_STATUS_FAILED;
+            return convrot_launch(static_cast<CUDAStream>(context.stream), nodes[0], static_cast<const float*>(nodes[0]->src[0]->data), 1.f);
         }
     }
 
@@ -451,6 +455,12 @@ namespace SD_CUDA_NAMESPACE {
                                : sd_rms_affine::launch<CUDABFloat16, sd_rms_affine::Kind::Residual>(stream, op, dst);
         return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
+
+#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
+    ggml_status rms_affine_convrot_half(CUDAStream stream, ggml_tensor* dst, const void* out, float out_scale) {
+        return sd_rms_affine::convrot_launch(stream, dst, static_cast<const half*>(out), out_scale);
+    }
+#endif
 
     void register_rms_affine(ggml_backend_dev_t device) {
         ggml_ext_kernel_desc desc = {};

@@ -142,11 +142,17 @@ namespace sd_i8_cutlass {
         }
     };
 
-    template <class Map>
+    static CUTLASS_DEVICE half2 scaled_half2(float x, float y, float scale) {
+        auto clamp = [](float v) { return fminf(fmaxf(v, -65504.f), 65504.f); };
+        return __floats2half2_rn(clamp(x * scale), clamp(y * scale));
+    }
+
+    template <class Map, bool Half = false>
     struct GatedStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>> {
         using Base = cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>>;
         struct Arguments : Base::Arguments {
-            bool situ = false;
+            bool situ        = false;
+            float half_scale = 1.f;
         };
         using Params = Arguments;
 
@@ -157,16 +163,18 @@ namespace sd_i8_cutlass {
 
         GatedStore() = default;
         CUTLASS_HOST_DEVICE GatedStore(Params const& params, typename Base::SharedStorage const& shared)
-            : Base(params, shared), situ(params.situ) {}
+            : Base(params, shared), situ(params.situ), half_scale(params.half_scale) {}
 
-        bool situ = false;
+        bool situ        = false;
+        float half_scale = 1.f;
 
         template <class CB>
         struct Callbacks : CB {
             bool situ;
+            float half_scale;
 
-            CUTLASS_DEVICE Callbacks(CB const& base, bool situ)
-                : CB(base), situ(situ) {}
+            CUTLASS_DEVICE Callbacks(CB const& base, bool situ, float half_scale)
+                : CB(base), situ(situ), half_scale(half_scale) {}
             CUTLASS_DEVICE void end_step(int step) {
                 auto src    = cute::filter(this->tC_rAux);
                 auto coords = cute::filter(this->tC_cAux(cute::_, cute::_, cute::_, step));
@@ -180,7 +188,11 @@ namespace sd_i8_cutlass {
                                                   : make_float2(__fmul_rn(a.x / (1.f + expf(-a.x)), a.y), __fmul_rn(a.z / (1.f + expf(-a.z)), a.w));
                         int64_t n = cute::get<1>(this->problem_shape), m = cute::get<0>(this->problem_shape);
                         int64_t offset                                                 = cute::get<0>(coord) * (n / 2) + cute::get<1>(coord) / 2 + cute::get<2>(coord) * m * (n / 2);
-                        *reinterpret_cast<float2*>(this->params_ptr->ptr_aux + offset) = value;
+                        if constexpr (Half) {
+                            *reinterpret_cast<half2*>(reinterpret_cast<half*>(this->params_ptr->ptr_aux) + offset) = scaled_half2(value.x, value.y, half_scale);
+                        } else {
+                            *reinterpret_cast<float2*>(this->params_ptr->ptr_aux + offset) = value;
+                        }
                     }
                 }
             }
@@ -188,7 +200,7 @@ namespace sd_i8_cutlass {
         template <class Shape>
         CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord tile, int tid, Shape shape) {
             auto cb = Base::get_callbacks(tile, tid, shape);
-            return Callbacks<decltype(cb)>(cb, situ);
+            return Callbacks<decltype(cb)>(cb, situ, half_scale);
         }
     };
 
@@ -210,11 +222,60 @@ namespace sd_i8_cutlass {
         }
     };
 
-    template <class Config, bool StreamK, bool PackedW4 = false>
+    template <class Map>
+    struct HalfStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>> {
+        using Base = cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>>;
+        struct Arguments : Base::Arguments {
+            float half_scale = 1.f;
+        };
+        using Params = Arguments;
+
+        template <class Shape>
+        static constexpr Params to_underlying_arguments(Shape const&, Arguments const& args, void*) {
+            return args;
+        }
+
+        HalfStore() = default;
+        CUTLASS_HOST_DEVICE HalfStore(Params const& params, typename Base::SharedStorage const& shared)
+            : Base(params, shared), half_scale(params.half_scale) {}
+
+        float half_scale = 1.f;
+
+        template <class CB>
+        struct Callbacks : CB {
+            float half_scale;
+
+            CUTLASS_DEVICE Callbacks(CB const& base, float half_scale)
+                : CB(base), half_scale(half_scale) {}
+            CUTLASS_DEVICE void end_step(int step) {
+                auto src    = cute::filter(this->tC_rAux);
+                auto coords = cute::filter(this->tC_cAux(cute::_, cute::_, cute::_, step));
+                CUTLASS_PRAGMA_UNROLL
+                for (int i = 0; i < cute::size(src); ++i) {
+                    auto coord = coords(i);
+                    if (cute::elem_less(coord, this->problem_shape)) {
+                        const float4 value             = *reinterpret_cast<const float4*>(&src(i));
+                        const half2 pair[2]            = {scaled_half2(value.x, value.y, half_scale), scaled_half2(value.z, value.w, half_scale)};
+                        const int64_t row              = cute::get<0>(coord) + int64_t(cute::get<2>(coord)) * cute::get<0>(this->problem_shape);
+                        auto* dst                      = reinterpret_cast<half*>(this->params_ptr->ptr_aux) + row * cute::get<1>(this->problem_shape) + cute::get<1>(coord);
+                        *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(pair);
+                    }
+                }
+            }
+        };
+        template <class Shape>
+        CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord tile, int tid, Shape shape) {
+            auto cb = Base::get_callbacks(tile, tid, shape);
+            return Callbacks<decltype(cb)>(cb, half_scale);
+        }
+    };
+
+    template <class Config, bool StreamK, bool PackedW4 = false, bool Half = false>
     struct DenseTypes {
+        static constexpr bool kHalf  = Half;
         static constexpr bool kSplit = false;
         static constexpr bool kGated = false;
-        static constexpr bool kBias  = !PackedW4;
+        static constexpr bool kBias  = !PackedW4 && !Half;
         using Weight                 = std::conditional_t<PackedW4, cutlass::int4b_t, int8_t>;
         using Tile                   = typename Config::Tile;
         using Warp                   = typename Config::Warp;
@@ -228,7 +289,7 @@ namespace sd_i8_cutlass {
         using Store                  = cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>>;
         using Add                    = cutlass::epilogue::threadblock::VisitorCompute<AddBias, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
         using Biased                 = cutlass::epilogue::threadblock::Sm80EVT<Add, ScaleW, Row>;
-        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, std::conditional_t<kBias, Biased, ScaleW>>;
+        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<std::conditional_t<Half, HalfStore<Map>, Store>, std::conditional_t<kBias, Biased, ScaleW>>;
         using Kernel                 = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
             int8_t,
             cutlass::layout::RowMajor,
@@ -254,7 +315,7 @@ namespace sd_i8_cutlass {
             std::conditional_t<PackedW4, cutlass::arch::OpMultiplyAddMixedInputUpcast, cutlass::arch::OpMultiplyAddSaturate>>::GemmKernel;
         using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     };
-    template <class Config, bool StreamK, bool Split = false>
+    template <class Config, bool StreamK, bool Split = false, bool Half = false>
     struct GatedTypes {
         static constexpr bool kSplit = Split;
         static constexpr bool kBias  = false;
@@ -269,7 +330,7 @@ namespace sd_i8_cutlass {
         using Mul                    = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
         using ScaleX                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, cutlass::epilogue::threadblock::VisitorAccFetch, Col>;
         using ScaleW                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, ScaleX, Row>;
-        using Store                  = GatedStore<Map>;
+        using Store                  = GatedStore<Map, Half>;
         using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, ScaleW>;
         using GemmBase               = typename cutlass::gemm::kernel::DefaultGemmUniversal<int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float, cutlass::layout::RowMajor, int, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Tile, Warp, cutlass::gemm::GemmShape<16, 8, 32>, cutlass::epilogue::thread::LinearCombination<float, 4, int, float>, Swizzle, Config::kStages, cutlass::arch::OpMultiplyAddSaturate, cutlass::gemm::SharedMemoryClearOption::kNone, false, false, false, cutlass::layout::NoPermute, cutlass::layout::NoPermute, WeightLayout>::GemmKernel;
         using VisitorEpilogue        = cutlass::epilogue::threadblock::EpilogueWithVisitorCallbacks<typename GemmBase::Epilogue, Epilogue, 1>;
@@ -298,6 +359,7 @@ namespace sd_i8_cutlass {
         SDI8GemmActivation activation;
         bool packed_w4;
         bool split;
+        float half_scale    = 0.f;
         size_t kernel_bytes = 0, scratch_offset = 0;
         int occupancy                                                                                                                                                  = 0;
         ggml_status (*launch)(Plan&, const int8_t*, const int8_t*, const float*, const float*, float*, void*, cudaStream_t, const int8_t*, const float*, const float*) = nullptr;
@@ -310,7 +372,9 @@ namespace sd_i8_cutlass {
             // A negative zero default preserves signed-zero outputs.
             epilogue = {{scales, {bias, -0.f, {}}, {}}, {out, {p.output_stride, cute::_1{}, p.rows * p.output_stride}}};
         } else if constexpr (Types::kGated) {
-            epilogue = {scales, {{out, {p.n, cute::_1{}, p.rows * p.n}}, p.activation == SDI8GemmActivation::Situ}};
+            epilogue = {scales, {{out, {p.n, cute::_1{}, p.rows * p.n}}, p.activation == SDI8GemmActivation::Situ, p.half_scale}};
+        } else if constexpr (Types::kHalf) {
+            epilogue = {scales, {{out, {p.output_stride, cute::_1{}, p.rows * p.output_stride}}, p.half_scale}};
         } else {
             epilogue = {scales, {out, {p.output_stride, cute::_1{}, p.rows * p.output_stride}}};
         }
@@ -392,6 +456,17 @@ namespace sd_i8_cutlass {
             p.rows >= 4096 && p.rows < 8192 && p.n == 16384 && p.k == 3072 &&
             configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 4>, false>>(p))
             return true;
+        // FP16 outputs cover the Ada shapes whose consumers are bound by memory bandwidth.
+        if (p.half_scale != 0.f) {
+            if (p.device.major != 8 || p.device.minor != 9 || p.packed_w4 || p.rows < 2048 || p.rows >= 8192 || p.n < 2048)
+                return false;
+            if (p.split)
+                return p.n >= 16384 && configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 8>, false, true, true>>(p);
+            if (p.activation != SDI8GemmActivation::None || p.output_stride != p.n)
+                return false;
+            return p.k >= 8192 ? configure_kernel<DenseTypes<TileConfig<128, 256, 64, 4, 8>, false, false, true>>(p)
+                               : configure_kernel<DenseTypes<TileConfig<128, 256, 64>, false, false, true>>(p);
+        }
         // On Ada, split SwiGLU (e.g. Z-Image w1+w3) fits two CTAs/SM with 128x128 3-stage Band=8.
         if (p.device.major == 8 && p.device.minor == 9 && p.split && p.activation == SDI8GemmActivation::Swiglu &&
             p.rows >= 2048 && p.rows < 8192 && p.n >= 16384 &&
@@ -426,7 +501,7 @@ namespace sd_i8_cutlass {
     }
 }
 struct SDI8CudaGemmPlan : sd_i8_cutlass::Plan {};
-static SDI8CudaGemmPlan* prepare_gemm(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, SDI8GemmActivation activation, size_t* workspace, bool packed_w4, bool split, int64_t output_stride) {
+static SDI8CudaGemmPlan* prepare_gemm(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, SDI8GemmActivation activation, size_t* workspace, bool packed_w4, bool split, int64_t output_stride, float half_scale = 0.f) {
 #ifdef SD_CUDA_FORCE_CUBLAS
     return nullptr;
 #else
@@ -445,6 +520,7 @@ static SDI8CudaGemmPlan* prepare_gemm(ggml_backend_dev_t device, int64_t rows, i
     p->activation    = activation;
     p->packed_w4     = packed_w4;
     p->split         = split;
+    p->half_scale    = half_scale;
     if (!sd_i8_cutlass::configure(*p)) {
         delete p;
         return nullptr;
@@ -453,16 +529,16 @@ static SDI8CudaGemmPlan* prepare_gemm(ggml_backend_dev_t device, int64_t rows, i
     return p;
 #endif
 }
-SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, SDI8GemmActivation activation, size_t* workspace, bool packed_w4) {
-    return prepare_gemm(device, rows, n, k, activation, workspace, packed_w4, false, n);
+SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, SDI8GemmActivation activation, size_t* workspace, bool packed_w4, float half_scale) {
+    return prepare_gemm(device, rows, n, k, activation, workspace, packed_w4, false, n, half_scale);
 }
 SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_strided(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, int64_t output_stride, size_t* workspace) {
     return prepare_gemm(device, rows, n, k, SDI8GemmActivation::None, workspace, false, false, output_stride);
 }
-SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_split(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, size_t* workspace) {
+SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_split(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, size_t* workspace, float half_scale) {
     if (n > INT_MAX / 2 || k > INT_MAX / 16384)
         return nullptr;
-    return prepare_gemm(device, rows, 2 * n, k, SDI8GemmActivation::Swiglu, workspace, false, true, 2 * n);
+    return prepare_gemm(device, rows, 2 * n, k, SDI8GemmActivation::Swiglu, workspace, false, true, 2 * n, half_scale);
 }
 ggml_status sd_cuda_i8_gemm_execute(SDI8CudaGemmPlan* plan, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, void* scratch, cudaStream_t stream, const float* bias) {
     if (bias && (plan->activation != SDI8GemmActivation::None || plan->packed_w4))

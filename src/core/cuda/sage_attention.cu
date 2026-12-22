@@ -9,6 +9,9 @@
 #include <initializer_list>
 #include <map>
 #include "sage_kernels.cuh"
+#ifdef SD_CUDA_I8_CUTLASS
+#include "i8_half_projection.h"
+#endif
 
 static constexpr int sage_cuda_version = __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10;
 
@@ -232,8 +235,8 @@ namespace sd_cuda {
         problem.scale    = params.scale;
         problem.v_scale  = params.v_scale;
         problem.rope.enabled        = true;
-        problem.rope.q_src          = static_cast<const float*>(q->data);
-        problem.rope.k_src          = static_cast<const float*>(k->data);
+        problem.rope.q_src          = q->data;
+        problem.rope.k_src          = k->data;
         problem.rope.q_w            = static_cast<const float*>(qw->data);
         problem.rope.k_w            = static_cast<const float*>(kw->data);
         problem.rope.pe             = static_cast<const float*>(pe->data);
@@ -304,6 +307,82 @@ namespace sd_cuda {
             return 0;
         return 3;
     }
+
+#ifdef SD_CUDA_I8_CUTLASS
+    // QKV projection + fused RoPE attention + ConvRot. Every QKV reader is bound by memory
+    // bandwidth, so the projection stays in the workspace as FP16.
+    static int sage_projection_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+        auto* g         = const_cast<ggml_cgraph*>(graph);
+        const int count = ggml_graph_n_nodes(g);
+        const auto* mat = ggml_graph_node(g, first);
+        SDI8Operation op;
+        if (!i8::half_projection_describe(mat, &op))
+            return 0;
+        int index = first + 1;
+        while (index < count && index < first + 8 && (ggml_graph_node(g, index)->op == GGML_OP_RESHAPE || ggml_graph_node(g, index)->op == GGML_OP_VIEW))
+            ++index;
+        if (index >= count || sage_rope_convrot_match(device, graph, index, user_data) != 3)
+            return 0;
+        const auto* attn = ggml_graph_node(g, index);
+        for (int i = 0; i < 3; ++i) {
+            const auto* view = attn->src[i];
+            if (view->view_src != mat || view->type != GGML_TYPE_F32 || view->view_offs % 16 != 0)
+                return 0;
+        }
+        return i8::half_projection_supported(device, mat) ? index - first + 3 : 0;
+    }
+
+    struct SageProjectionPlan {
+        SDI8CudaGemmPlan* gemm = nullptr;
+        size_t attention       = 0;
+        size_t output          = 0;
+    };
+
+    static ggml_status sage_projection_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
+        auto* p        = new SageProjectionPlan;
+        *state         = p;
+        size_t scratch = 0, attention = 0;
+        p->gemm = i8::half_projection_prepare(ggml_backend_get_device(backend), nodes[0], 1.f, &scratch);
+        if (!p->gemm || sage_rope_prepare(backend, nodes + count - 3, 3, nullptr, &attention, user_data) != GGML_STATUS_SUCCESS)
+            return GGML_STATUS_FAILED;
+        p->output    = GGML_PAD(scratch, 256);
+        p->attention = p->output + GGML_PAD(size_t(ggml_nelements(nodes[0])) * sizeof(half), 256);
+        *workspace   = p->attention + attention;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static void sage_projection_destroy(void* state, void*) {
+        auto* p = static_cast<SageProjectionPlan*>(state);
+        if (p)
+            sd_cuda_i8_gemm_free(p->gemm);
+        delete p;
+    }
+
+    static ggml_status sage_projection_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+        const auto& p    = *static_cast<const SageProjectionPlan*>(state);
+        const auto* attn = nodes[count - 3];
+        ggml_ext_gpu_context context;
+        SDSageRopeAttentionParams params;
+        if (!cuda_context(execution->backend, &context) || !sd_ggml_sage_rope_attn_describe(attn, &params))
+            return GGML_STATUS_FAILED;
+        auto stream       = static_cast<cudaStream_t>(context.stream);
+        auto* scratch     = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+        const auto status = i8::half_projection_execute(p.gemm, nodes[0], scratch + p.output, scratch, stream);
+        if (status != GGML_STATUS_SUCCESS)
+            return status;
+        auto problem       = sage_rope_problem(attn, params);
+        auto source        = [&](int i) { return scratch + p.output + attn->src[i]->view_offs / sizeof(float) * sizeof(half); };
+        problem.rope.f16   = true;
+        problem.rope.q_src = source(0);
+        problem.rope.k_src = source(1);
+        problem.v.data     = source(2);
+        problem.v.f16      = true;
+        const auto kernel  = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
+        if (!sage::launch(stream, problem, kernel, false, scratch + p.attention, static_cast<int8_t*>(nodes[count - 1]->data)))
+            return GGML_STATUS_FAILED;
+        return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+#endif
 
     static ggml_status sage_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void* user_data) {
         ggml_ext_gpu_context context;
@@ -405,6 +484,18 @@ namespace sd_cuda {
         rope_desc.supports = nullptr;
         rope_desc.match    = sage_rope_convrot_match;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &rope_desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+#ifdef SD_CUDA_I8_CUTLASS
+        ggml_ext_kernel_desc projection = rope_desc;
+        projection.name                 = "sd.linear_i8.sage_rope_attn_convrot.cuda.v1";
+        projection.custom_op            = sd_ggml_i8_op();
+        projection.priority             = 360;
+        projection.match                = sage_projection_match;
+        projection.prepare              = sage_projection_prepare;
+        projection.destroy              = sage_projection_destroy;
+        projection.execute              = sage_projection_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &projection, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
 
         ggml_ext_kernel_desc classes = {};
         classes.abi_version          = GGML_EXT_ABI_VERSION;

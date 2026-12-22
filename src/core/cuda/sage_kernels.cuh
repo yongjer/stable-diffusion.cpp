@@ -51,8 +51,9 @@ namespace sd_cuda::sage {
     // Optional fused QK RMSNorm + interleaved RoPE inputs (eliminates Q_rope/K_rope DRAM round-trips).
     struct RopeArgs {
         bool enabled       = false;
-        const float* q_src = nullptr;
-        const float* k_src = nullptr;
+        const void* q_src      = nullptr;
+        const void* k_src      = nullptr;
+        bool f16               = false;
         const float* q_w   = nullptr;
         const float* k_w   = nullptr;
         const float* pe    = nullptr;
@@ -642,7 +643,8 @@ namespace sd_cuda::sage {
     }
 
     // In-register RMSNorm + affine + interleaved RoPE for D=128 (4 floats per lane).
-    static __device__ __forceinline__ void apply_rms_rope_128(const float* __restrict__ x_row,
+    template <typename T>
+    static __device__ __forceinline__ void apply_rms_rope_128(const T* __restrict__ x_row,
                                                               const float* __restrict__ weight,
                                                               const float* __restrict__ pe,
                                                               int token,
@@ -653,7 +655,7 @@ namespace sd_cuda::sage {
         float v[4], sums[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            v[j]    = x_row[j * 32 + lane];
+            v[j]    = float(x_row[j * 32 + lane]);
             sums[j] = warp_reduce_sum_rn(__fmul_rn(v[j], v[j]));
         }
         const float sum   = __fadd_rn(__fadd_rn(sums[0], sums[2]), __fadd_rn(sums[1], sums[3]));
@@ -676,7 +678,7 @@ namespace sd_cuda::sage {
     }
 
     struct RopeQuantQArgs {
-        const float* q_src;
+        const void* q_src;
         const float* q_w;
         const float* pe;
         int64_t head_stride;
@@ -692,6 +694,7 @@ namespace sd_cuda::sage {
     };
 
     // Single-pass fused Q RMSNorm + interleaved RoPE + per-thread INT8 quantization (D=128).
+    template <typename T>
     static __global__ void __launch_bounds__(256) sage_rope_quantize_q_128(const RopeQuantQArgs a) {
         const int block   = blockIdx.x;
         const int plane   = blockIdx.y;
@@ -699,7 +702,7 @@ namespace sd_cuda::sage {
         const int lane    = threadIdx.x % 32;
         const int batch   = plane / a.hq;
         const int head    = plane % a.hq;
-        const float* base = a.q_src + size_t(batch) * a.batch_stride + size_t(head) * a.head_stride;
+        const T* base     = static_cast<const T*>(a.q_src) + size_t(batch) * a.batch_stride + size_t(head) * a.head_stride;
 
         float values[16];
         float amax = 0.0f;
@@ -734,7 +737,7 @@ namespace sd_cuda::sage {
     }
 
     struct RopeKStatsVArgs {
-        const float* k_src;
+        const void* k_src;
         const float* k_w;
         const float* pe;
         int64_t k_head_stride;
@@ -755,6 +758,7 @@ namespace sd_cuda::sage {
 
     // blockIdx.z == 0: fused K RMSNorm + interleaved RoPE -> FP16 workspace + per-channel k_mean.
     // blockIdx.z == 1: per-channel V FP8 absmax scale.
+    template <typename T>
     static __global__ void __launch_bounds__(256) sage_rope_k_stats_v_128(const RopeKStatsVArgs a) {
         const int plane  = blockIdx.y;
         const int chunks = gridDim.x;
@@ -767,7 +771,7 @@ namespace sd_cuda::sage {
             const int lane    = threadIdx.x % 32;
             const int batch   = plane / a.heads;
             const int head    = plane % a.heads;
-            const float* base  = a.k_src + size_t(batch) * a.k_batch_stride + size_t(head) * a.k_head_stride;
+            const T* base     = static_cast<const T*>(a.k_src) + size_t(batch) * a.k_batch_stride + size_t(head) * a.k_head_stride;
             float* k_out_plane = a.k_rope + size_t(plane) * a.length * 128;
 
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1076,17 +1080,19 @@ namespace sd_cuda::sage {
                 RopeQuantQArgs q_args = {p.rope.q_src, p.rope.q_w, p.rope.pe,
                                          p.rope.q_head_stride, p.rope.q_token_stride, p.rope.q_batch_stride,
                                          p.rope.rot_half, p.rope.eps_q, lq, hq, q_blocks, b.q, b.q_scale};
-                sage_rope_quantize_q_128<<<dim3(q_blocks, q_planes), 256, 0, stream>>>(q_args);
+                auto quantize_q       = p.rope.f16 ? sage_rope_quantize_q_128<half> : sage_rope_quantize_q_128<float>;
+                quantize_q<<<dim3(q_blocks, q_planes), 256, 0, stream>>>(q_args);
 
                 RopeKStatsVArgs kv_args = {p.rope.k_src, p.rope.k_w, p.rope.pe,
                                            p.rope.k_head_stride, p.rope.k_token_stride, p.rope.k_batch_stride,
                                            p.rope.rot_half, p.rope.eps_k, p.v, hk, lk, k_rope,
                                            reinterpret_cast<float*>(data + work.stats), counters,
                                            b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f};
-                sage_rope_k_stats_v_128<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
+                auto k_stats_v          = p.rope.f16 ? sage_rope_k_stats_v_128<half> : sage_rope_k_stats_v_128<float>;
+                k_stats_v<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
 
                 QuantArgs qkv_args = {};
-                qkv_args.k         = {k_rope, false, 128, int64_t(lk) * 128, int64_t(hk) * lk * 128, nullptr};
+                qkv_args.k           = {k_rope, false, 128, int64_t(lk) * 128, int64_t(hk) * lk * 128, nullptr};
                 qkv_args.v           = p.v;
                 qkv_args.head_dim    = 128;
                 qkv_args.lq          = lq;

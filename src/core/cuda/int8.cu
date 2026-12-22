@@ -3,6 +3,8 @@
 #include "core/ggml_extensions.h"
 #ifdef SD_CUDA_I8_CUTLASS
 #include "core/cuda/i8_gemm.h"
+#include "core/cuda/i8_half_projection.h"
+#include "core/cuda/rms_affine.h"
 #else
 struct SDI8CudaGemmPlan;
 #endif
@@ -73,7 +75,8 @@ namespace SD_CUDA_NAMESPACE {
             d = index == 0 ? -d : d;
             return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
         }
-        static __global__ void quantize_convrot(const float* src, int8_t* dst, float* scales, int64_t k, int64_t rows, int64_t dst_stride) {
+        template <typename Input>
+        static __global__ void quantize_convrot(const Input* src, int8_t* dst, float* scales, int64_t k, int64_t rows, int64_t dst_stride, float src_scale) {
             constexpr int group_size = 256;
             const int64_t row        = blockIdx.x;
             const int tid            = threadIdx.x;
@@ -81,7 +84,7 @@ namespace SD_CUDA_NAMESPACE {
                 return;
             extern __shared__ float values[];
             __shared__ float maxima[32];
-            const float* src_row = src + row * k;
+            const Input* src_row = src + row * k;
             int8_t* dst_row      = dst + row * dst_stride;
             float local_max = 0.0f;
             {
@@ -92,7 +95,7 @@ namespace SD_CUDA_NAMESPACE {
                     for (int j = 0; j < 8; ++j) {
                         const int64_t i   = group * group_size + j * 32 + lane;
                         const float value = src_row[i];
-                        v[j]              = value * (1.0f / 16.0f);
+                        v[j]              = value * (src_scale / 16.0f);
                     }
                     // One logical warp owns H256, keeping every butterfly in registers.
 #pragma unroll
@@ -1009,6 +1012,131 @@ namespace SD_CUDA_NAMESPACE {
                 return GGML_STATUS_FAILED;
             return GGML_STATUS_SUCCESS;
         }
+
+        static int residual_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (fusion_disabled() || first + 1 >= ggml_graph_n_nodes(g))
+                return 0;
+            const auto* mat = ggml_graph_node(g, first);
+            const auto* rms = ggml_graph_node(g, first + 1);
+            SDRMSAffineConvrotParams params;
+            if (!sd_ggml_rms_affine_convrot_describe(rms, &params) || rms->src[0] != mat)
+                return 0;
+            for (int i = 1; i < 6; ++i)
+                if (rms->src[i] == mat)
+                    return 0;
+            return i8::half_projection_supported(device, mat) ? 2 : 0;
+        }
+        static void residual_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
+            if (fusion_disabled())
+                return;
+            for (int i = 2; i < ggml_graph_n_nodes(graph); ++i) {
+                SDRMSAffineConvrotParams params;
+                const auto* rms = ggml_graph_node(graph, i);
+                SDI8Operation op;
+                if (!sd_ggml_rms_affine_convrot_describe(rms, &params) || !i8::half_projection_describe(rms->src[0], &op))
+                    continue;
+                // The next block's modulation is computed between the projection and its residual.
+                for (int j = i - 2; j >= std::max(0, i - 32); --j) {
+                    if (ggml_graph_node(graph, j) == rms->src[0]) {
+                        ggml_ext_graph_delay(graph, j, 1, i);
+                        break;
+                    }
+                }
+            }
+        }
+        static ggml_status residual_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int, void** state, size_t* workspace, void*) {
+            auto* p      = new SplitPlan;
+            *state       = p;
+            auto device  = ggml_backend_get_device(backend);
+            p->device    = cuda_device_info(device).device;
+            size_t bytes = 0;
+            p->gemm      = i8::half_projection_prepare(device, nodes[0], sd_cuda_i8_half_scale, &bytes);
+            if (!p->gemm)
+                return GGML_STATUS_FAILED;
+            size_t total = (bytes + 255) / 256 * 256;
+            p->output    = reserve(total, size_t(ggml_nelements(nodes[0])) * sizeof(half));
+            *workspace   = total;
+            return GGML_STATUS_SUCCESS;
+        }
+        static ggml_status residual_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void* state, void*) {
+            auto& p = *static_cast<SplitPlan*>(state);
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context) || context.device != p.device)
+                return GGML_STATUS_FAILED;
+            auto stream      = static_cast<CUDAStream>(context.stream);
+            auto* scratch    = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+            const auto error = i8::half_projection_execute(p.gemm, nodes[0], scratch + p.output, scratch, stream);
+            return error == GGML_STATUS_SUCCESS ? rms_affine_convrot_half(stream, nodes[1], scratch + p.output, 1.f / sd_cuda_i8_half_scale) : error;
+        }
+
+        // SwiGLU followed by H256 ConvRot: both kernels are bound by memory bandwidth on the
+        // activation between them, so it stays in the workspace as FP16 instead of FP32.
+        static int split_quant_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (first + 3 >= ggml_graph_n_nodes(g) || split_match(device, graph, first, user_data) != 3)
+                return 0;
+            const auto* glu   = ggml_graph_node(g, first + 2);
+            const auto* quant = ggml_graph_node(g, first + 3);
+            int group         = 0;
+            const int64_t k = glu->ne[0], rows = ggml_nrows(glu);
+            SDI8Operation gate;
+            if (!sd_ggml_i8_describe(glu->src[0], &gate) || !sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != glu || k % 256 != 0 ||
+                rows > INT_MAX || size_t(k) * sizeof(float) + 256 > cuda_device_info(device).shared_memory)
+                return 0;
+            size_t workspace     = 0;
+            auto* gemm           = sd_cuda_i8_gemm_prepare_split(device, rows, k, gate.weight->ne[0], &workspace, sd_cuda_i8_half_scale);
+            const bool supported = gemm != nullptr;
+            sd_cuda_i8_gemm_free(gemm);
+            return supported ? 4 : 0;
+        }
+        static ggml_status split_quant_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*) {
+            auto* p     = new SplitPlan;
+            *state      = p;
+            auto device = ggml_backend_get_device(backend);
+            p->device   = cuda_device_info(device).device;
+            SDI8Operation gate, up;
+            if (count != 4 || !split_describe(device, nodes, gate, up))
+                return GGML_STATUS_FAILED;
+            const auto* glu = nodes[2];
+            size_t bytes    = 0;
+            p->gemm         = sd_cuda_i8_gemm_prepare_split(device, ggml_nrows(glu), glu->ne[0], gate.weight->ne[0], &bytes, sd_cuda_i8_half_scale);
+            if (!p->gemm)
+                return GGML_STATUS_FAILED;
+            size_t total = (bytes + 255) / 256 * 256;
+            p->output    = reserve(total, size_t(ggml_nelements(glu)) * sizeof(half));
+            *workspace   = total;
+            return GGML_STATUS_SUCCESS;
+        }
+        static ggml_status split_quant_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void* state, void*) {
+            auto& p         = *static_cast<SplitPlan*>(state);
+            const auto* glu = nodes[2];
+            auto* dst       = nodes[3];
+            SDI8Operation gate, up;
+            ggml_ext_gpu_context context;
+            if (!sd_ggml_i8_describe(glu->src[0], &gate) || !sd_ggml_i8_describe(glu->src[1], &up) ||
+                !cuda_context(execution->backend, &context) || context.device != p.device)
+                return GGML_STATUS_FAILED;
+            auto stream       = static_cast<CUDAStream>(context.stream);
+            auto* scratch     = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+            const auto* input = static_cast<const int8_t*>(gate.input->data);
+            const int64_t k = glu->ne[0], rows = ggml_nrows(glu);
+            const int64_t padded = (rows + 3) / 4 * 4;
+            const auto* scales   = gate.packed ? reinterpret_cast<const float*>(input + gate.weight->ne[0] * padded) : static_cast<const float*>(gate.input_scale->data);
+            if (sd_cuda_i8_gemm_execute_split(p.gemm, input, static_cast<const int8_t*>(gate.weight->data), static_cast<const int8_t*>(up.weight->data),
+                                              scales, static_cast<const float*>(gate.weight_scale->data), static_cast<const float*>(up.weight_scale->data),
+                                              reinterpret_cast<float*>(scratch + p.output), scratch, stream) != GGML_STATUS_SUCCESS)
+                return GGML_STATUS_FAILED;
+            // The GEMM has consumed its inputs, so the destination may reuse their memory.
+            auto* output        = static_cast<int8_t*>(dst->data);
+            const size_t shared = size_t(k) * sizeof(float);
+            if ((padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success) ||
+                (shared >= (48 << 10) && cuda_set_shared_memory(quantize_convrot<half>, int(shared)) != cuda_success))
+                return GGML_STATUS_FAILED;
+            quantize_convrot<half><<<unsigned(rows), 256, shared, stream>>>(reinterpret_cast<const half*>(scratch + p.output), output,
+                                                                            reinterpret_cast<float*>(output + k * padded), k, rows, k, 1.f / sd_cuda_i8_half_scale);
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
 #endif
         static CUDAError convrot_launch(const Plan& p, CUDAStream stream, const float* src, int8_t* dst, float* scales, float* partial) {
             if (p.padded > p.rows) {
@@ -1034,7 +1162,7 @@ namespace SD_CUDA_NAMESPACE {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (!configured[p.device.device]) {
-                        auto error = cuda_set_shared_memory(quantize_convrot, int(p.device.shared_memory - 128));
+                        auto error = cuda_set_shared_memory(quantize_convrot<float>, int(p.device.shared_memory - 128));
                         if (error != cuda_success)
                             return error;
                         configured[p.device.device] = true;
@@ -1042,7 +1170,7 @@ namespace SD_CUDA_NAMESPACE {
                 }
                 // Keep 256 threads for large K (e.g. 10240) so two CTAs stay resident per SM on Ada.
                 int threads = p.k <= 1024 ? 128 : 256;
-                quantize_convrot<<<unsigned(p.rows), threads, shared, stream>>>(src, dst, scales, p.k, p.rows, p.k);
+                quantize_convrot<float><<<unsigned(p.rows), threads, shared, stream>>>(src, dst, scales, p.k, p.rows, p.k, 1.f);
             } else {
                 const int64_t groups = p.k / 256, total_groups = p.rows * groups;
                 convrot_group_amax_i8_cuda<<<unsigned(total_groups), 64, 0, stream>>>(ConvrotInput{src}, partial, p.k, groups, total_groups);
@@ -1436,6 +1564,19 @@ namespace SD_CUDA_NAMESPACE {
         desc.prepare   = sd_i8_cuda::split_prepare;
         desc.execute   = sd_i8_cuda::split_execute;
         desc.destroy   = sd_i8_cuda::split_destroy;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        desc.name     = "sd.linear_i8.swiglu_split_convrot.cuda.v1";
+        desc.priority = 270;
+        desc.match    = sd_i8_cuda::split_quant_match;
+        desc.optimize = nullptr;
+        desc.prepare  = sd_i8_cuda::split_quant_prepare;
+        desc.execute  = sd_i8_cuda::split_quant_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        desc.name     = "sd.linear_i8.rms_affine_convrot.cuda.v1";
+        desc.match    = sd_i8_cuda::residual_match;
+        desc.optimize = sd_i8_cuda::residual_optimize;
+        desc.prepare  = sd_i8_cuda::residual_prepare;
+        desc.execute  = sd_i8_cuda::residual_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
