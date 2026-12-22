@@ -161,7 +161,7 @@ namespace ZImage {
             }
         }
 
-        bool has_convrot_i8(int group = 256) const {
+        bool has_convrot_i8(const GGMLRunnerContext* ctx, int group = 256) const {
             if (split_qkv) {
                 return false;
             }
@@ -170,7 +170,7 @@ namespace ZImage {
                 return false;
             }
             auto qkv = std::dynamic_pointer_cast<Linear>(it->second);
-            return qkv && qkv->has_convrot_i8(group);
+            return qkv && qkv->has_convrot_i8(ctx, group);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
@@ -295,10 +295,10 @@ namespace ZImage {
             blocks["w3"] = std::make_shared<Linear>(dim, hidden_dim, false);
         }
 
-        bool has_convrot_i8(int group = 256) const {
+        bool has_convrot_i8(const GGMLRunnerContext* ctx, int group = 256) const {
             auto w1 = std::dynamic_pointer_cast<Linear>(blocks.at("w1"));
             auto w3 = std::dynamic_pointer_cast<Linear>(blocks.at("w3"));
-            return w1 && w3 && w1->has_convrot_i8(group) && w3->has_convrot_i8(group);
+            return w1 && w3 && w1->has_convrot_i8(ctx, group) && w3->has_convrot_i8(ctx, group);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -364,13 +364,13 @@ namespace ZImage {
             }
         }
 
-        bool can_prequant_attention(int group = 256) const {
+        bool can_prequant_attention(const GGMLRunnerContext* ctx, int group = 256) const {
             if (!modulation) {
                 return false;
             }
             auto attn = std::dynamic_pointer_cast<JointAttention>(blocks.at("attention"));
             auto norm = std::dynamic_pointer_cast<RMSNorm>(blocks.at("attention_norm1"));
-            return attn && attn->has_convrot_i8(group) && norm && norm->has_affine();
+            return attn && attn->has_convrot_i8(ctx, group) && norm && norm->has_affine();
         }
 
         std::shared_ptr<RMSNorm> get_attention_norm1() const {
@@ -421,7 +421,7 @@ namespace ZImage {
                 ggml_tensor* ffn_in = nullptr;
 #ifndef SD_USE_UPSTREAM_GGML
                 if (!ctx->weight_adapter && attention_norm2->has_affine() && ffn_norm1->has_affine() &&
-                    feed_forward->has_convrot_i8(256) && x->ne[2] == 1 && x->ne[3] == 1) {
+                    feed_forward->has_convrot_i8(ctx, 256) && x->ne[2] == 1 && x->ne[3] == 1) {
                     auto fused = ggml_ext_rms_affine_convrot(ctx, x, residual,
                                                              attention_norm2->get_weight(), gate_msa,
                                                              ffn_norm1->get_weight(), scale_mlp,
@@ -1004,7 +1004,7 @@ namespace ZImage {
                     std::vector<ggml_tensor*> next_mods;
                     std::shared_ptr<RMSNorm> next_norm1 = nullptr;
                     ggml_tensor* next_scale             = nullptr;
-                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(256)) {
+                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(ctx, 256)) {
                         next_mods  = next_block->compute_modulation(ctx, t_emb);
                         next_norm1 = next_block->get_attention_norm1();
                         next_scale = next_mods[0];
@@ -1015,7 +1015,9 @@ namespace ZImage {
                                                               next_norm1, next_scale, next_norm1 ? &out_next_xq : nullptr);
                     next_xq                  = out_next_xq;
                     cur_mods                 = next_xq ? std::move(next_mods) : std::vector<ggml_tensor*>{};
-                    sd::ggml_graph_cut::mark_graph_cut(img, "z_image.noise_refiner." + std::to_string(i), "img");
+                    // A fused img and next_xq are views of one tensor. Cutting there keeps later segments
+                    // from recomputing the previous blocks to obtain next_xq.
+                    sd::ggml_graph_cut::mark_graph_cut(next_xq ? next_xq->view_src : img, "z_image.noise_refiner." + std::to_string(i), "img");
                 }
             }
 
@@ -1050,7 +1052,7 @@ namespace ZImage {
                     std::vector<ggml_tensor*> next_mods;
                     std::shared_ptr<RMSNorm> next_norm1 = nullptr;
                     ggml_tensor* next_scale             = nullptr;
-                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(256)) {
+                    if (next_block && !ctx->weight_adapter && next_block->can_prequant_attention(ctx, 256)) {
                         next_mods  = next_block->compute_modulation(ctx, t_emb);
                         next_norm1 = next_block->get_attention_norm1();
                         next_scale = next_mods[0];
@@ -1064,7 +1066,7 @@ namespace ZImage {
                     }
                     next_xq  = has_hint ? nullptr : out_next_xq;
                     cur_mods = next_xq ? std::move(next_mods) : std::vector<ggml_tensor*>{};
-                    sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.layers." + std::to_string(i), "txt_img");
+                    sd::ggml_graph_cut::mark_graph_cut(next_xq ? next_xq->view_src : txt_img, "z_image.layers." + std::to_string(i), "txt_img");
                 }
             }
 

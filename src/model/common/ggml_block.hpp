@@ -164,8 +164,9 @@ public:
         return it != params.end() && it->second != nullptr && it->second->type == GGML_TYPE_I8;
     }
 
-    bool has_convrot_i8(int group = 256) const {
-        return has_i8_weight() && !w4_convrot_kind && int8_convrot && int8_convrot_group_size == group && scale == 1.f;
+    bool has_convrot_i8(const GGMLRunnerContext* ctx, int group = 256) const {
+        const float effective_scale = ctx->linear_scale > 0.f ? ctx->linear_scale : scale;
+        return has_i8_weight() && !w4_convrot_kind && int8_convrot && int8_convrot_group_size == group && effective_scale == 1.f;
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
