@@ -41,6 +41,26 @@ pause and present a short plan before editing.
 
 ---
 
+## Verification in This Fork
+
+`test/`, `HANDOFF.md`, and `TASK.md` exist only in the owner's local checkout and
+are never committed. When `test/verify` is missing, say that nothing was verified.
+
+* Read `HANDOFF.md` (state, decisions, failed approaches) and `TASK.md` before
+  starting, and update both when done.
+* Run `test/verify` after every change, and `test/verify --full` before a commit
+  and after rebasing onto `upstream/master`. Report the line it prints. It
+  rebuilds both CUDA builds first, so never test with older binaries.
+* A failing check means the change is wrong. Do not loosen limits, extend
+  `test/known-format-failures.txt`, or replace expected images to make it pass.
+  `test/acceptance/README.md` covers changes that are meant to alter the output.
+* Add a case to `test/regress/op_test.cpp` for every new or changed CUDA op.
+* Ask the user before: force-pushing, downloading or deleting model files,
+  deleting build directories, Docker images or `bench-*` data, and stopping a
+  `zit-server` or `qi21-server` that you did not start.
+
+---
+
 ## Repository Map and Editing Boundaries
 
 This is a routing map for agents, not a full architecture document. The layout
