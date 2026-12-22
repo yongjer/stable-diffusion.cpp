@@ -89,6 +89,8 @@ namespace sd {
         friend class GraphExecution;
 
         std::map<uintptr_t, std::unique_ptr<ExecutionSession>> sessions_;
+        // The operator pool keeps its peak size, so only growth beyond it needs free memory.
+        std::map<ggml_backend_t, size_t> op_pool_peaks_;
 
         void sync_residency(ExecutionSession& session);
 

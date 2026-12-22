@@ -16,6 +16,8 @@ namespace sd {
         ggml_backend_t backend = nullptr;
         size_t bytes           = 0;
         size_t scratch_bytes   = 0;
+        // Peak of the backend's internal operator pool, which graph measurements do not cover.
+        size_t op_pool_bytes = 0;
     };
 
     class ComputeWorkspace {

@@ -514,6 +514,9 @@ namespace sd::weights {
         if (sd_backend_is(request.compute_backend, "CUDA"))
             demand.safety_margin = 1024ULL * 1024ULL * 1024ULL;
 #endif
+        // Large convolutions outgrow the fixed margin; half of it stays for everything else.
+        if (request.op_pool_bytes > 0)
+            demand.safety_margin = std::max(demand.safety_margin, add(request.op_pool_bytes, demand.safety_margin / 2));
         demand.reclaim = check == DeviceMemoryCheck::Reclaimable;
 
         // Snapshot every device the request touches; the evaluation itself reads no live state.

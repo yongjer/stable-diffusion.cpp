@@ -400,6 +400,28 @@ namespace sd {
         return true;
     }
 
+    // ggml's CUDA convolutions pad and convert the whole input to F16 in the backend's operator pool.
+    static size_t conv_pool_bytes(ggml_backend_t backend, ggml_cgraph* graph) {
+        if (!sd_backend_is(backend, "CUDA"))
+            return 0;
+        size_t peak = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            const auto* node = ggml_graph_node(graph, i);
+            const int dims   = node->op == GGML_OP_CONV_2D ? 2 : node->op == GGML_OP_CONV_3D ? 3
+                                                                                             : 0;
+            if (dims == 0 || node->src[0]->type != GGML_TYPE_F16)
+                continue;
+            const auto* input = node->src[1];
+            size_t bytes      = sizeof(ggml_fp16_t);
+            for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                const int64_t padding = dim < dims ? 2 * int64_t(node->op_params[dims + dim]) : 0;
+                bytes *= size_t(input->ne[dim] + padding);
+            }
+            peak = std::max(peak, bytes);
+        }
+        return peak;
+    }
+
     ComputeWorkspace::Measurement GraphExecution::measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs) {
         auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
             if (external_outputs != nullptr && external_outputs->count(tensor)) {
@@ -418,8 +440,11 @@ namespace sd {
             return manager_ == nullptr || manager_->residency().ensure_host_memory(bytes, task_.weights, 0, require_available);
         };
         // Whole-graph probes can be much larger than any segment that will actually run.
-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(),
-                                           external_outputs != nullptr, ensure_host_memory);
+        auto measurement = session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(),
+                                                       external_outputs != nullptr, ensure_host_memory);
+        if (!measurement.buffers.empty())
+            measurement.buffers.front().op_pool_bytes = conv_pool_bytes(session_.backend_, graph);
+        return measurement;
     }
 
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
@@ -444,7 +469,10 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit});
-            requests.back().recoverable = task_.capacity_failure_recoverable;
+            requests.back().recoverable   = task_.capacity_failure_recoverable;
+            const auto pool               = engine_.op_pool_peaks_.find(size.backend);
+            const size_t pool_peak        = pool == engine_.op_pool_peaks_.end() ? 0 : pool->second;
+            requests.back().op_pool_bytes = size.op_pool_bytes - std::min(size.op_pool_bytes, pool_peak);
         }
         return requests;
     }
@@ -929,6 +957,8 @@ namespace sd {
             if (!execute_segment(segment_graph, n_threads, weights, defer_sync)) {
                 return fail_segment("execution");
             }
+            auto& pool_peak = engine_.op_pool_peaks_[session_.backend_];
+            pool_peak       = std::max(pool_peak, primary.op_pool_bytes);
             if (defer_prefetch)
                 enqueue();
             if (defer_sync)
