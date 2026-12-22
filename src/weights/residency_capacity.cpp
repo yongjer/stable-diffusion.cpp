@@ -541,7 +541,7 @@ namespace sd::weights {
             item.pool_accounted     = sd_backend_get_buffer_cache_memory(device, item.free_bytes, item.total_bytes, item.pool_bytes);
             if (demand.reclaim && item.pool_bytes > 0)
                 ggml_backend_dev_memory(device, &item.free_without_pool, &item.total_without_pool);
-            const auto device_type = ggml_backend_dev_type(device);
+            const auto device_type = sd_backend_dev_type(device);
             item.vulkan            = sd_backend_is(backend, "Vulkan");
             item.integrated        = device_type == GGML_BACKEND_DEVICE_TYPE_IGPU;
 #if defined(__linux__)

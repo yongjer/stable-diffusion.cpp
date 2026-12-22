@@ -614,24 +614,25 @@ bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_byte
     return dev != nullptr;
 }
 
+enum ggml_backend_dev_type sd_backend_dev_type(ggml_backend_dev_t device) {
+    // ggml_backend_dev_type() can query the driver on every call (CUDA reads all device
+    // properties), and callers run inside per-tensor residency loops and per-step capacity checks.
+    static std::mutex mutex;
+    static std::unordered_map<ggml_backend_dev_t, enum ggml_backend_dev_type> types;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = types.find(device);
+    if (it == types.end()) {
+        it = types.emplace(device, ggml_backend_dev_type(device)).first;
+    }
+    return it->second;
+}
+
 bool sd_backend_is_cpu(ggml_backend_t backend) {
     if (backend == nullptr) {
         return false;
     }
     auto dev = ggml_backend_get_device(backend);
-    if (dev == nullptr) {
-        return false;
-    }
-    // ggml_backend_dev_type() can query the driver on every call (CUDA reads all device
-    // properties), and this check runs inside per-tensor residency loops.
-    static std::mutex mutex;
-    static std::unordered_map<ggml_backend_dev_t, bool> is_cpu_by_device;
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = is_cpu_by_device.find(dev);
-    if (it == is_cpu_by_device.end()) {
-        it = is_cpu_by_device.emplace(dev, ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU).first;
-    }
-    return it->second;
+    return dev != nullptr && sd_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 sd::AllocStatus sd::backend_alloc_failure(ggml_backend_t backend) {
