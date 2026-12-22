@@ -28,18 +28,9 @@ namespace SD_CUDA_NAMESPACE {
     namespace sd_vae_nhwc {
 
         static cublasHandle_t vae_blas_handle(ggml_backend_t backend) {
-            static std::mutex mutex;
-            static std::unordered_map<ggml_backend_t, cublasHandle_t> handles;
-            std::lock_guard<std::mutex> lock(mutex);
-            auto it = handles.find(backend);
-            if (it != handles.end())
-                return it->second;
-            cublasHandle_t handle = nullptr;
-            if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
-                return nullptr;
-            cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH);
-            handles.emplace(backend, handle);
-            return handle;
+            const auto reg   = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            const auto query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
+            return query ? static_cast<cublasHandle_t>(query(backend)) : nullptr;
         }
 
         // NCHW F32 [W, H, C, N] -> NHWC F16 [C, W, H, N]
@@ -661,8 +652,6 @@ namespace SD_CUDA_NAMESPACE {
             if (!handle)
                 return GGML_STATUS_FAILED;
             auto stream = static_cast<cudaStream_t>(context.stream);
-            if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS)
-                return GGML_STATUS_FAILED;
 
             const auto* q    = dst->src[0];
             const auto* k    = dst->src[1];
