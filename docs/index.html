@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stable-diffusion.cpp for RTX 40</title>
+<meta name="description" content="A fork of stable-diffusion.cpp that is 1.16x to 1.62x faster than the original on an RTX 4060 Ti, with the same commands and model files.">
+<meta property="og:title" content="stable-diffusion.cpp for RTX 40">
+<meta property="og:description" content="1.16x to 1.62x faster than the original on an RTX 4060 Ti. Same commands, same model files.">
+<meta property="og:image" content="https://yongjer.github.io/stable-diffusion.cpp/site/social.jpg">
+<meta property="og:url" content="https://yongjer.github.io/stable-diffusion.cpp/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#141a26);--ink:light-dark(#1b1511,#f3f1ee);--soft:light-dark(#5b524b,#b9b6b3);--line:light-dark(#ddd6d0,#333c4d);--fox:#ff8a2b;--night:#1d2b45;--mark:light-dark(#b84a00,#ff9d4d);--slow:light-dark(#8e98a8,#7d8aa1);--shade:light-dark(#eef1f6,#1c2434)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Archivo,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+.band{padding:clamp(36px,5vw,72px) max(5vw,16px)}
+.in{max-width:1160px;margin:auto}
+h1,h2{font-weight:800;font-stretch:115%;line-height:1.05;margin:0;text-wrap:balance}
+h1{font-size:clamp(33px,5vw,52px);max-width:17ch}
+h2{font-size:clamp(27px,3.4vw,38px);max-width:24ch}
+h3{font-size:20px;line-height:1.25;margin:0 0 6px}
+p{margin:0 0 14px;max-width:66ch}
+a{color:inherit;text-underline-offset:3px}
+a:focus-visible,button:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;margin-bottom:clamp(24px,4vw,48px);font-weight:600}
+nav a{text-decoration:none;padding:8px 0}nav a:hover{text-decoration:underline}nav b{margin-right:auto}
+.hero{background:var(--fox);color:#1b1108;padding-top:18px}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:clamp(24px,4vw,56px);align-items:center}
+.lead{font-size:19px;margin:20px 0 24px}
+.cta{display:flex;flex-wrap:wrap;gap:12px}
+.btn,button{font:600 16px/1.2 Archivo,Arial,sans-serif;min-height:44px;padding:11px 18px;border:2px solid #1b1108;border-radius:8px;background:none;color:#1b1108;cursor:pointer;text-decoration:none}
+.btn.main,button.main,button[aria-pressed=true]{background:#1b1108;color:#fff}
+.lanes{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+figure{margin:0}canvas{display:block;width:100%;aspect-ratio:1;background:#1b1108;border-radius:8px}
+figcaption{display:flex;justify-content:space-between;flex-wrap:wrap;font-weight:600;padding-top:8px}
+time{font:800 26px/1.1 Archivo,Arial,sans-serif;font-variant-numeric:tabular-nums;width:100%}
+.pick{display:flex;flex-wrap:wrap;gap:8px}.pick button{padding:9px 13px}
+.note{font-size:14px;margin:10px 0 0}
+.bars{margin-top:28px;display:grid;gap:26px}
+.row{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:4px 24px}
+.row h3{margin:0}.row small{display:block;font-size:14px;color:var(--soft);font-weight:400}
+.bar{display:flex;align-items:center;gap:10px;margin:3px 0;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar i{height:26px;background:var(--slow);border-radius:3px}.bar.f i{background:var(--fox)}.bar.f{color:var(--mark)}
+.blue{background:var(--night);color:#f3f1ee}
+.why{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px clamp(24px,5vw,64px);margin-top:30px}
+.why strong{display:block;font-size:34px;line-height:1.1;font-weight:800;color:#ffa85c;margin-bottom:8px}
+.why p{color:#d5dae4;margin:0}
+table{width:100%;border-collapse:collapse;margin-top:26px}
+th,td{text-align:left;vertical-align:top;padding:13px 16px 13px 0;border-bottom:1px solid var(--line)}
+thead th{font-size:18px}tbody th{width:24%}td{width:38%}td:last-child{font-weight:600}
+.stay{background:var(--shade)}ul{margin:18px 0 0;padding-left:20px;max-width:66ch}li{margin-bottom:8px}
+pre{overflow-x:auto;background:var(--night);color:#f3f1ee;padding:18px 20px;border-radius:8px;font:14.5px/1.6 ui-monospace,Menlo,Consolas,monospace;margin:20px 0}
+.get{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 40px}
+footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
+@media(max-width:820px){.top,.why,.get{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){thead{display:none}tbody tr{display:block;border-bottom:1px solid var(--line);padding:14px 0}tbody th,td{display:block;width:auto;border:0;padding:2px 0}td::before{content:attr(data-l) ": ";font-weight:400;color:var(--soft)}}
+</style>
+</head>
+<body>
+<header class="hero band"><div class="in">
+<nav><b>stable-diffusion.cpp for RTX 40</b><a href="#why">Why it is faster</a><a href="#compare">Compare</a><a href="#install">Install</a><a href="https://github.com/yongjer/stable-diffusion.cpp">GitHub</a></nav>
+<div class="top">
+<div>
+<h1>Same prompt, same seed, up to 1.62x faster</h1>
+<p class="lead">This fork of stable-diffusion.cpp is built for speed on NVIDIA RTX 40 cards. It takes the same commands and the same model files as the original, and it beat the original on all three models measured so far.</p>
+<div class="cta"><a class="btn main" href="#install">Install it</a><a class="btn" href="https://github.com/yongjer/stable-diffusion.cpp">View on GitHub</a></div>
+</div>
+<div>
+<div class="pick" role="group" aria-label="Model" id="pick"></div>
+<div class="lanes">
+<figure><canvas id="c0" width="720" height="720" role="img" aria-label="Image from the original"></canvas><figcaption><span>Original</span><time id="t0">11.74 s</time></figcaption></figure>
+<figure><canvas id="c1" width="720" height="720" role="img" aria-label="Image from this fork"></canvas><figcaption><span>This fork</span><time id="t1">7.26 s</time></figcaption></figure>
+</div>
+<button class="main" id="go">Race them in real time</button>
+<p class="note">Both finished images are real outputs. The race uses median times measured on an RTX 4060 Ti. The sharpening during the race is a simulation, not real intermediate steps. <span id="about"></span></p>
+</div>
+</div>
+</div></header>
+
+<main>
+<section class="band"><div class="in">
+<h2>What 100 images cost you</h2>
+<p style="margin-top:14px">Minutes for 100 images at 1024x1024 and 8 steps, calculated from the median time per image with the model kept in memory. Shorter is better.</p>
+<div class="bars" id="bars"></div>
+</div></section>
+
+<section class="band blue" id="why"><div class="in">
+<h2>Why it is faster</h2>
+<div class="why">
+<div><strong>10.43 s to 6.19 s</strong><h3>Scaled FP8 models run as INT8</h3><p>Sampling time for FLUX.2 klein. At startup, the loader converts FP8 weights that come with scales to INT8 in memory. It takes about a second and leaves your file untouched. The original runs them as FP8, which this fork can also do.</p></div>
+<div><strong>0.94 s to 0.21 s</strong><h3>A new image decoder path</h3><p>Decode time for Z-Image-Turbo. The VAE runs in half precision with a memory layout that suits the GPU, on convolutions built with CUTLASS. It applies to FLUX.1-type VAEs. Others gain less, such as 0.96 s to 0.75 s for FLUX.2 klein.</p></div>
+<div><strong>4.91 s to 3.91 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for Z-Image-Turbo. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The norm and attention fusions work only for Z-Image so far.</p></div>
+<div><strong>Upstream included</strong><h3>You do not give up features</h3><p>The fork merges the original regularly, most recently on 25 December 2026. New models and upstream speedups arrive here too, and the fork's own work goes on top.</p></div>
+</div>
+</div></section>
+
+<section class="band" id="compare"><div class="in">
+<h2>Original or fork?</h2>
+<table>
+<thead><tr><th></th><th>Original</th><th>This fork</th></tr></thead>
+<tbody>
+<tr><th>Goal</th><td data-l="Original">Broad support for many GPUs and platforms</td><td data-l="This fork">Beat the original on RTX 40, for models of the past year</td></tr>
+<tr><th>Scaled FP8 diffusion weights on CUDA</th><td data-l="Original">Run as FP8</td><td data-l="This fork">Run as INT8 by default, with an option to keep FP8</td></tr>
+<tr><th>Commands and model files</th><td data-l="Original">sd-cli, sd-server, GGUF, safetensors</td><td data-l="This fork">The same</td></tr>
+<tr><th>AI-written pull requests</th><td data-l="Original">AI help is allowed if a human reviews and understands every line and is the sole author</td><td data-l="This fork">Welcome, with AI co-authors. Timings and pixel checks decide</td></tr>
+</tbody></table>
+</div></section>
+
+<section class="band stay"><div class="in">
+<h2>When the original is the better choice</h2>
+<ul>
+<li>You use an AMD, Intel, or Apple GPU, or a CPU. The fork's own work targets NVIDIA cards, and nothing here is tested on other hardware.</li>
+<li>You need exactly the same pixels as the original. The composition matches, but small details move.</li>
+<li>You want proof on your own card first. Only an RTX 4060 Ti on Linux has been measured, with three models. The <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#scoreboard">scoreboard</a> lists the models not measured yet.</li>
+</ul>
+</div></section>
+
+<section class="band" id="install"><div class="in">
+<h2>Build it in four lines</h2>
+<p style="margin-top:14px">These options target RTX 40 cards. Use CUDA 12.8 or newer to get the faster SageAttention2++ kernel.</p>
+<pre>git clone --recursive https://github.com/yongjer/stable-diffusion.cpp
+cd stable-diffusion.cpp
+cmake -B build -DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j</pre>
+<div class="get">
+<div><h3>Already using the original?</h3><p>Point your scripts at the new <code>sd-cli</code> or <code>sd-server</code>. Your options and weights stay the same. Both versions ran these tests with <code>--attn-type sage</code>.</p></div>
+<div><h3>Starting fresh?</h3><p>The <a href="https://github.com/yongjer/stable-diffusion.cpp#quick-start">quick start</a> has a complete Z-Image-Turbo command, and the <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md">RTX 40 guide</a> lists the files to download.</p></div>
+</div>
+</div></section>
+</main>
+
+<footer class="band"><div class="in">
+<p>Measured on 25 December 2026 against upstream commit 0a45f1e, on one RTX 4060 Ti 16 GB. For each model, both programs were built with the same CUDA version (12.6 for Qwen-Image 2.1, 12.9 for the others) and got the same weights and flags. The Qwen-Image 2.1 weights are a locally converted finetune, so that result cannot be reproduced from public files alone. <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#benchmark-method">Full method</a>.</p>
+<p>An independent fork of <a href="https://github.com/leejet/stable-diffusion.cpp">leejet/stable-diffusion.cpp</a>, not affiliated with it. It exists because of that project and its contributors. MIT license.</p>
+</div></footer>
+
+<script>
+{
+const M=[
+ {id:'klein',name:'FLUX.2 klein',info:'base 4B, FP8, CFG 4',t:[11.74,7.26],s:[10.43,6.19],about:'FLUX.2 klein gets its speed from running the FP8 file as INT8. Kept in FP8, this fork needs 11.37 s.'},
+ {id:'zimage',name:'Z-Image-Turbo',info:'INT8',t:[6.03,4.29],s:[4.91,3.91]},
+ {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[9.24,7.99],s:[6.33,6.02]}];
+const $=i=>document.getElementById(i),cv=[$('c0'),$('c1')],tm=[$('t0'),$('t1')],small=document.createElement('canvas');
+let cur=M[0],raf=0;
+for(const m of M)m.img=['upstream','fork'].map((k,i)=>{const im=new Image();im.onload=()=>{if(cur===m&&!raf)paint(i,8)};im.src=`site/${m.id}-${k}.webp`;return im});
+function paint(i,step){
+ const g=cv[i].getContext('2d'),im=cur.img[i],n=step>=8?720:[6,9,13,20,32,54,96,180][step];
+ if(!im.complete||!im.naturalWidth)return;
+ small.width=small.height=n;small.getContext('2d').drawImage(im,0,0,n,n);
+ g.imageSmoothingEnabled=true;g.drawImage(small,0,0,720,720);
+}
+function done(){cancelAnimationFrame(raf);raf=0;$('go').textContent='Race them in real time';[0,1].forEach(i=>{paint(i,8);tm[i].textContent=cur.t[i].toFixed(2)+' s'});$('about').textContent=cur.about||''}
+$('go').onclick=()=>{
+ if(raf)return done();
+ $('go').textContent='Skip to the result';
+ const t0=performance.now(),last=[-1,-1];
+ const tick=now=>{
+  const e=Math.max(0,(now-t0)/1000);
+  [0,1].forEach(i=>{const s=e>=cur.t[i]?8:Math.min(7,Math.floor(e/cur.s[i]*8));if(s!==last[i])paint(i,last[i]=s);tm[i].textContent=Math.min(e,cur.t[i]).toFixed(2)+' s'});
+  if(e>=Math.max(...cur.t))done();else raf=requestAnimationFrame(tick)};
+ raf=requestAnimationFrame(tick)};
+$('pick').innerHTML=M.map((m,i)=>`<button aria-pressed="${!i}">${m.name}</button>`).join('');
+[...$('pick').children].forEach((b,i)=>b.onclick=()=>{[...$('pick').children].forEach(x=>x.setAttribute('aria-pressed',x===b));cur=M[i];done()});
+done();
+const max=M[0].t[0];
+$('bars').innerHTML=M.map(m=>`<div class="row"><h3>${m.name}<small>${m.info}</small></h3><div>${m.t.map((t,i)=>`<div class="bar${i?' f':''}"><i style="width:${t/max*62}%"></i>${(t*100/60).toFixed(1)} min ${i?'fork':'original'}</div>`).join('')}</div></div>`).join('');
+}
+</script>
+</body>
+</html>

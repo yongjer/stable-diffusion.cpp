@@ -53,6 +53,9 @@ pause and present a short plan before editing.
 * Prefer work on shared paths (INT8 ConvRot linear layers, attention, VAE
   convolutions, weight streaming) over work that helps one model. Most models of
   the past year ship INT8 ConvRot weights.
+* The headline numbers appear in `README.md`, `docs/rtx40.md`, and the GitHub Pages
+  site `docs/index.html`. Change all three together, and check every claim about
+  upstream against its latest commit.
 * Merge upstream before comparing. Many upstream speedups target these models.
 * After a merge, check that every fusion still matches. A fusion that stops
   matching gives correct images and no error, only a slower run.
