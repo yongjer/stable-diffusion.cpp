@@ -1,16 +1,20 @@
-## Summary
+## What and why
 
-<!-- Describe what changed and why. Keep the PR focused on one clear change. -->
+<!-- One change per PR. -->
 
-## Related Issue / Discussion
+## Evidence
 
-<!-- Link related issues, discussions, or previous PRs if applicable. -->
+<!-- See the evidence table in CONTRIBUTING.md. Paste the commands and their real output. -->
 
-## Additional Information
+- GPU, driver, CUDA version:
+- Command:
+- Time before / after (warm runs):
+- Maximum pixel difference against the parent commit:
 
-<!-- Add verification notes, screenshots, sample output, or other context when applicable. -->
+## Not tested
 
-## Checklist
+<!-- GPUs, models, resolutions, or modes that you did not run. -->
 
-- [ ] I have read and confirmed this PR follows the [contribution guidelines](https://github.com/leejet/stable-diffusion.cpp/blob/master/CONTRIBUTING.md).
-- [ ] If this PR adds or changes model support, I have added or updated its usage guide and relevant model index/README entries following the [model documentation requirements](https://github.com/leejet/stable-diffusion.cpp/blob/master/CONTRIBUTING.md#model-documentation).
+## Written by
+
+<!-- Human, AI tool, or both. This does not affect the review. -->

@@ -1,33 +1,34 @@
 # Contributing
 
-This document collects general contribution conventions for this repository.
-
-## Before You Start
-
-Before opening a PR, please search existing PRs to avoid duplicating ongoing work.
-
-For large-scale refactors or changes with broad impact, please open an issue first to discuss the approach before submitting a PR.
-
-If you want to update a third-party dependency, please open an issue first instead of submitting a direct PR. See [Dependency Updates](#dependency-updates) for details.
+This fork makes the diffusion models of the past year run faster than upstream on
+NVIDIA RTX 40 (Ada) GPUs. Its rules differ from leejet/stable-diffusion.cpp: changes are judged by evidence, not by
+who or what wrote them. See the [README](README.md#scope) for what is in scope.
 
 ## Pull Requests
 
-When contributing from a fork, use a fork under your personal GitHub account and enable **Allow edits from maintainers**. This lets maintainers make follow-up fixes directly on the PR branch.
+Keep each PR to one change. AI agents may write the code, the tests, and the PR
+description. Every PR states:
 
-PRs from organization-owned forks are automatically closed when opened or reopened because GitHub does not support this maintainer-edit option for those forks. Submit the changes from a personal fork instead. See [GitHub's documentation](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork).
+- What changed and why.
+- The GPU, driver, CUDA version, and the exact command that was run.
+- The evidence below that applies.
 
-Keep each PR focused on one clear change. Large or overly complex PRs are harder to review and may not be merged.
+| Change | Required evidence |
+|---|---|
+| Faster kernel or fusion | Time before and after on the same machine, from at least three warm runs each |
+| Meant to keep the output | Maximum pixel difference against the parent commit with the same seed. It must be 0 |
+| Meant to change the output | Side-by-side images, plus the error of the changed op against an exact CPU reference |
+| New or changed CUDA op | A numerical check against a CPU reference. Include sizes that are not multiples of the tile |
+| Bug fix | A command that fails before the change and passes after it |
 
-Do not include test code or test scripts in commits or PRs. Keep them local and report verification results in the PR description.
+PSNR on a finished image is not evidence of correctness. In our tests an Euler
+step that was wrong by 10% still scored 31 dB. Compare pixels exactly, or compare
+one op against a reference.
 
-Follow Conventional Commit-style subjects seen in history: `feat:`, `fix:`, `refactor:`, `ci:`, `docs:`, `chore:`. Keep subjects imperative and scoped.
+Say what you did not test. An honest "not run on a 4090" is useful.
 
-PRs should include:
-
-- What changed and why (short problem/solution summary).
-- Verification evidence when applicable (commands and key outputs).
-- Linked issue/PR context when applicable.
-- Screenshots or sample outputs for UI/visual behavior changes.
+Test code is welcome in a PR. Follow the Conventional Commit subjects in the
+history: `perf(cuda):`, `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`.
 
 ## Documentation
 
@@ -160,21 +161,24 @@ usage, reuse across models, and measured binary-size cost. Document the matching
 JSON and CLI option for models that require an external tokenizer, and fail
 initialization clearly when it is missing.
 
-## AI-Assisted Contributions
+## AI Contributions
 
-AI tools may be used to assist development, but contributors are responsible for the quality and correctness of the submitted code.
+AI-written changes are welcome, including ones a human has not read line by line.
+They must meet the same evidence rules as any other change.
 
-If any part of a contribution was generated with AI assistance, the contributor must perform a thorough human review before submitting the PR and understand every changed line.
+- Listing an AI tool as co-author (`Co-Authored-By:`) is allowed and encouraged.
+- Agents start from [AGENTS.md](AGENTS.md).
+- Do not report a check that did not run. PRs with made-up results are closed.
 
-Do not list AI tools as co-authors. The human contributor is the sole responsible author of the submitted code.
-
-Please do not submit AI-generated code that you do not understand, and do not include meaningless experiments, temporary test code, or unrelated generated output in a PR.
+Changes from this fork that go to leejet/stable-diffusion.cpp must follow that
+project's contribution rules instead, which differ on all of the above.
 
 ## Dependency Updates
 
-Do not submit PRs that update `ggml`. `ggml` updates are performed only after local validation by the maintainer.
-
-Other third-party dependencies are not updated unless necessary. If you want to update a dependency, please open an issue first instead of submitting a direct PR.
+`ggml` points to the `sd.cpp-patched` branch of
+[yongjer/ggml](https://github.com/yongjer/ggml/tree/sd.cpp-patched), which is
+leejet/ggml plus CUDA patches. A change that needs a ggml patch should say so and
+link the ggml commit. Update other dependencies only when a change needs it.
 
 ## Security & Configuration
 

@@ -27,6 +27,7 @@ For the project overview and supported models, see the [project README](../READM
 
 ## Devices and performance
 
+- [RTX 40 performance guide](rtx40.md)
 - [Backend selection and device placement](guides/backend.md)
 - [Performance and memory usage](guides/performance.md)
 - [Inference caching](guides/caching.md)

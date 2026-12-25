@@ -4,6 +4,10 @@ This document is for AI coding agents working in this repository. It should
 describe agent-specific workflow, repository routing, editing boundaries, and
 project-specific pitfalls.
 
+This is an independent performance fork of leejet/stable-diffusion.cpp for NVIDIA
+RTX 40 (Ada, SM89) GPUs. AI-written changes are welcome here and are judged by
+evidence; `CONTRIBUTING.md` lists what each kind of change must show.
+
 For general contribution rules, including PR scope, commit conventions, code
 style, dependency updates, security hygiene, and AI-assisted contribution policy,
 see `CONTRIBUTING.md`.
@@ -41,6 +45,32 @@ pause and present a short plan before editing.
 
 ---
 
+## Direction of This Fork
+
+* The goal: every model released in the past year is faster than the latest
+  upstream on RTX 40. The scoreboard is in `docs/rtx40.md`. A model that was not
+  measured counts as unknown, not as a win.
+* Prefer work on shared paths (INT8 ConvRot linear layers, attention, VAE
+  convolutions, weight streaming) over work that helps one model. Most models of
+  the past year ship INT8 ConvRot weights.
+* Merge upstream before comparing. Many upstream speedups target these models.
+* After a merge, check that every fusion still matches. A fusion that stops
+  matching gives correct images and no error, only a slower run.
+* Optimize for Ada first. A change may drop portability to other backends in
+  CUDA-only files, but shared code must still build without CUDA.
+* Prefer optimizations that keep the output bit-identical. They need no image
+  review and can be proven correct with a pixel comparison.
+* Profile before optimizing. On the RTX 4060 Ti most remaining time outside the
+  INT8 GEMMs is limited by memory bandwidth, so count the bytes that a kernel
+  reads and writes first.
+* Gate tuning on what it depends on (SM count, L2 size, bandwidth, row count),
+  not only on `major == 8 && minor == 9`. Only the RTX 4060 Ti has been measured;
+  never claim results for other cards.
+* Take upstream changes by merge, not by rebasing `master`. The published history
+  of this fork must not be rewritten.
+
+---
+
 ## Verification in This Fork
 
 `test/`, `HANDOFF.md`, and `TASK.md` exist only in the owner's local checkout and
@@ -49,7 +79,7 @@ are never committed. When `test/verify` is missing, say that nothing was verifie
 * Read `HANDOFF.md` (state, decisions, failed approaches) and `TASK.md` before
   starting, and update both when done.
 * Run `test/verify` after every change, and `test/verify --full` before a commit
-  and after rebasing onto `upstream/master`. Report the line it prints. It
+  and after merging from `upstream/master`. Report the line it prints. It
   rebuilds both CUDA builds first, so never test with older binaries.
 * A failing check means the change is wrong. Do not loosen limits, extend
   `test/known-format-failures.txt`, or replace expected images to make it pass.
