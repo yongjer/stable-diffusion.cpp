@@ -116,7 +116,6 @@ namespace sd_cuda::sage {
         size_t stats      = 0;
         size_t counters   = 0;
         size_t output     = 0;
-        size_t k_rope     = 0;
         size_t mask_class = 0;
         size_t size       = 0;
 
@@ -157,8 +156,6 @@ namespace sd_cuda::sage {
             counters = reserve(2 * kv_planes * sizeof(uint32_t));
             if (kernel != Kernel::Int8)
                 output = reserve(D * p.lq * q_planes * sizeof(half));
-            if (p.rope.enabled)
-                k_rope = reserve(D * p.lk * kv_planes * sizeof(float));
             if (p.mask && !p.mask_class)
                 mask_class = reserve(size_t(p.mask_planes) * mask_q_blocks(p) * mask_k_tiles(p));
         }
@@ -540,31 +537,21 @@ namespace sd_cuda::sage {
         }
     }
 
-    // Four per-thread groups of 16 keys per 64-key tile after K smoothing; two warps share a
-    // group and combine their maxima through shared memory.
-    template <int D, bool ROTATE, bool REORDER>
-    static __device__ __forceinline__ void sage_quantize_key(const QuantArgs& a, int plane, int block) {
+    // Token of one of the eight rows that a warp holds in a 64-key tile.
+    static __device__ __forceinline__ int sage_key_token(int block, int warp, int warp_row) {
+        const int row = warp % 2 * 8 + warp_row;
+        return block * 64 + row / 2 * 8 + warp / 2 * 2 + row % 2;
+    }
+
+    // Four per-thread groups of 16 keys per 64-key tile; two warps share a group and combine
+    // their maxima through shared memory. values holds the smoothed (and rotated) keys.
+    template <int D>
+    static __device__ __forceinline__ void sage_store_key(const QuantArgs& a, int plane, int block, const float (&values)[D / 4]) {
         constexpr int VALUES = D / 4;
         const int warp       = threadIdx.x / 32;
         const int group      = warp / 2;
         const int lane       = threadIdx.x % 32;
-        const size_t base    = plane_offset(a.k, a.hk, plane);
-        const float* mean    = a.k_mean + size_t(plane) * D;
-        float values[VALUES];
-#pragma unroll
-        for (int i = 0; i < VALUES; ++i) {
-            const int index   = lane + i * 32;
-            const int channel = index % D;
-            const int row     = warp % 2 * 8 + index / D;
-            const int token   = block * 64 + row / 2 * 8 + group * 2 + row % 2;
-            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(input_token<REORDER>(a.k, plane, a.lk, token)) * a.k.token + channel) - mean[channel] : 0.0f;
-        }
-        if constexpr (ROTATE) {
-#pragma unroll
-            for (int row = 0; row < 8; ++row)
-                sage_hadamard<D>(values + row * (D / 32), lane);
-        }
-        float amax = 0.0f;
+        float amax           = 0.0f;
 #pragma unroll
         for (int i = 0; i < VALUES; ++i)
             amax = fmaxf(amax, fabsf(values[i]));
@@ -580,13 +567,35 @@ namespace sd_cuda::sage {
 #pragma unroll
         for (int i = 0; i < VALUES; ++i) {
             const int index = lane + i * 32;
-            const int row   = warp % 2 * 8 + index / D;
-            const int token = block * 64 + row / 2 * 8 + group * 2 + row % 2;
+            const int token = sage_key_token(block, warp, index / D);
             if (token < a.lk) {
                 const float value                  = values[i] / scale;
                 out[size_t(token) * D + index % D] = int8_t(__float2int_rz(value + copysignf(0.5f, value)));
             }
         }
+    }
+
+    template <int D, bool ROTATE, bool REORDER>
+    static __device__ __forceinline__ void sage_quantize_key(const QuantArgs& a, int plane, int block) {
+        constexpr int VALUES = D / 4;
+        const int warp       = threadIdx.x / 32;
+        const int lane       = threadIdx.x % 32;
+        const size_t base    = plane_offset(a.k, a.hk, plane);
+        const float* mean    = a.k_mean + size_t(plane) * D;
+        float values[VALUES];
+#pragma unroll
+        for (int i = 0; i < VALUES; ++i) {
+            const int index   = lane + i * 32;
+            const int channel = index % D;
+            const int token   = sage_key_token(block, warp, index / D);
+            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(input_token<REORDER>(a.k, plane, a.lk, token)) * a.k.token + channel) - mean[channel] : 0.0f;
+        }
+        if constexpr (ROTATE) {
+#pragma unroll
+            for (int row = 0; row < 8; ++row)
+                sage_hadamard<D>(values + row * (D / 32), lane);
+        }
+        sage_store_key<D>(a, plane, block, values);
     }
 
     // V [plane][head_dim][padded_kv] in the permuted, transposed token order that the 8-bit
@@ -748,7 +757,6 @@ namespace sd_cuda::sage {
         Input v;
         int heads;
         int length;
-        float* k_rope;
         float* partial;
         uint32_t* counters;
         float* k_mean;
@@ -756,7 +764,8 @@ namespace sd_cuda::sage {
         float fp8_max;
     };
 
-    // blockIdx.z == 0: fused K RMSNorm + interleaved RoPE -> FP16 workspace + per-channel k_mean.
+    // blockIdx.z == 0: per-channel k_mean of K after RMSNorm + interleaved RoPE. The rotated K is not
+    // stored: sage_rope_quantize_kv_128 recomputes it, which costs less than an FP32 round trip.
     // blockIdx.z == 1: per-channel V FP8 absmax scale.
     template <typename T>
     static __global__ void __launch_bounds__(256) sage_rope_k_stats_v_128(const RopeKStatsVArgs a) {
@@ -772,18 +781,14 @@ namespace sd_cuda::sage {
             const int batch   = plane / a.heads;
             const int head    = plane % a.heads;
             const T* base     = static_cast<const T*>(a.k_src) + size_t(batch) * a.k_batch_stride + size_t(head) * a.k_head_stride;
-            float* k_out_plane = a.k_rope + size_t(plane) * a.length * 128;
 
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (int token = begin + warp; token < end; token += 8) {
                 float rot[4];
                 apply_rms_rope_128(base + size_t(token) * a.k_token_stride, a.k_w, a.pe, token, a.rot_half, a.eps_k, lane, rot);
-                float* dst_tok = k_out_plane + size_t(token) * 128;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 4; ++j)
                     sum[j] += rot[j];
-                    dst_tok[j * 32 + lane] = rot[j];
-                }
             }
             __shared__ float sh_sum[8][128];
 #pragma unroll
@@ -885,16 +890,38 @@ namespace sd_cuda::sage {
             a.v_scale[size_t(plane) * 128 + channel] = fmaxf(fmaxf(hi, -lo), 1e-7f) / a.fp8_max;
     }
 
-    // Quantizes only K and V (used when Q was already quantized by sage_rope_quantize_q_128).
-    template <int D, ValueQuant VALUE>
-    static __global__ void __launch_bounds__(256) sage_quantize_kv(const QuantArgs a) {
+    // Quantizes K and V after sage_rope_k_stats_v_128. Each warp owns whole K tokens, so it
+    // repeats the RMSNorm + RoPE of the statistics pass with bit-identical results.
+    template <typename T>
+    static __global__ void __launch_bounds__(256) sage_rope_quantize_kv_128(const QuantArgs a, const RopeKStatsVArgs rope) {
         int block = blockIdx.x;
-        if (block < a.k_blocks * a.kv_planes) {
-            sage_quantize_key<D, false, false>(a, block / a.k_blocks, block % a.k_blocks);
+        if (block >= a.k_blocks * a.kv_planes) {
+            block -= a.k_blocks * a.kv_planes;
+            sage_quantize_value<128, ValueQuant::Fp8, false>(a, block / a.v_blocks, block % a.v_blocks);
             return;
         }
-        block -= a.k_blocks * a.kv_planes;
-        sage_quantize_value<D, VALUE, false>(a, block / a.v_blocks, block % a.v_blocks);
+        const int plane   = block / a.k_blocks;
+        block             = block % a.k_blocks;
+        const int warp    = threadIdx.x / 32;
+        const int lane    = threadIdx.x % 32;
+        const T* base     = static_cast<const T*>(rope.k_src) + size_t(plane / a.hk) * rope.k_batch_stride + size_t(plane % a.hk) * rope.k_head_stride;
+        const float* mean = a.k_mean + size_t(plane) * 128;
+        float values[32];
+#pragma unroll
+        for (int row = 0; row < 8; ++row) {
+            const int token = sage_key_token(block, warp, row);
+            float rot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (token < a.lk) {
+                apply_rms_rope_128(base + size_t(token) * rope.k_token_stride, rope.k_w, rope.pe, token, rope.rot_half, rope.eps_k, lane, rot);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    rot[j] -= mean[j * 32 + lane];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values[row * 4 + j] = rot[j];
+        }
+        sage_store_key<128>(a, plane, block, values);
     }
 
     // Per-warp INT8 groups of TOKENS tokens for the FP16 PV kernel.
@@ -1073,7 +1100,6 @@ namespace sd_cuda::sage {
                 const int q_blocks  = pad_to(lq, 128) / 32;
                 const int chunks    = Workspace::stat_chunks(p);
                 auto* counters = reinterpret_cast<uint32_t*>(data + work.counters);
-                auto* k_rope   = reinterpret_cast<float*>(data + work.k_rope);
                 if (chunks > 1)
                     cudaMemsetAsync(counters, 0, size_t(2) * kv_planes * sizeof(uint32_t), stream);
 
@@ -1085,14 +1111,13 @@ namespace sd_cuda::sage {
 
                 RopeKStatsVArgs kv_args = {p.rope.k_src, p.rope.k_w, p.rope.pe,
                                            p.rope.k_head_stride, p.rope.k_token_stride, p.rope.k_batch_stride,
-                                           p.rope.rot_half, p.rope.eps_k, p.v, hk, lk, k_rope,
+                                           p.rope.rot_half, p.rope.eps_k, p.v, hk, lk,
                                            reinterpret_cast<float*>(data + work.stats), counters,
                                            b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f};
                 auto k_stats_v          = p.rope.f16 ? sage_rope_k_stats_v_128<half> : sage_rope_k_stats_v_128<float>;
                 k_stats_v<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
 
                 QuantArgs qkv_args = {};
-                qkv_args.k           = {k_rope, false, 128, int64_t(lk) * 128, int64_t(hk) * lk * 128, nullptr};
                 qkv_args.v           = p.v;
                 qkv_args.head_dim    = 128;
                 qkv_args.lq          = lq;
@@ -1111,7 +1136,8 @@ namespace sd_cuda::sage {
                 qkv_args.v_scale     = b.v_scale;
                 qkv_args.v_mean      = b.v_mean;
                 const int kv_blocks  = qkv_args.k_blocks * kv_planes + qkv_args.v_blocks * kv_planes;
-                sage_quantize_kv<128, ValueQuant::Fp8><<<kv_blocks, 256, 0, stream>>>(qkv_args);
+                auto quantize_kv     = p.rope.f16 ? sage_rope_quantize_kv_128<half> : sage_rope_quantize_kv_128<float>;
+                quantize_kv<<<kv_blocks, 256, 0, stream>>>(qkv_args, kv_args);
             } else {
                 run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f);
                 run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b);
