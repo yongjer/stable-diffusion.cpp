@@ -189,11 +189,20 @@ Use `--linear-type i8` to run eligible Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
 Q4_K, Q5_K, Q6_K, and Q8_K linear layers through INT8 GEMM on CUDA, HIP, MUSA,
 and Vulkan. A bare mode applies to all models in the context, including
 diffusion models and text encoders loaded with `--llm`. The default is `auto`,
-which currently behaves like `raw`. With
-`--linear-type raw`, each layer uses its original execution path. Native INT8
+which converts FP8 diffusion weights on CUDA as described below and otherwise
+behaves like `raw`. With `--linear-type raw`, each layer uses its original execution path. Native INT8
 weights use their INT8 path in all three modes. For floating-point checkpoints,
 use `--type q4_0` (or another supported weight type) to quantize eligible weights
 at load time.
+
+FP8 E4M3 linear layers of the diffusion model that have a `weight_scale` are
+converted once, while loading. This is the default on CUDA. HIP, MUSA, and Vulkan
+need `--linear-type dit=i8`. The loader applies `weight_scale`, rotates each row by
+H256, and stores INT8 rows with one scale per row. The layers then behave like
+native INT8 ConvRot weights, including LoRA merging, and have no conversion cost
+per step. INT8 changes the image. Use `--linear-type dit=raw` to keep the FP8 path.
+Explicit type rules take precedence. FP8 weights without a `weight_scale`, FP8 text
+encoders, and row-split models keep the FP8 path.
 
 Use module assignments to apply a mode selectively. For example,
 `--linear-type dit=i8` selects runtime conversion for the diffusion module.

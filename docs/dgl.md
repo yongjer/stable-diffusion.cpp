@@ -1875,7 +1875,7 @@ argument for each selected module.
 | `disable_prefetch` | `--disable-prefetch` | Off |
 | `segmented_compute` | `--segmented-compute auto\|on\|off` | `auto` |
 | `disable_segmented_compute` | Deprecated alias for `segmented_compute`: `true` is `off`, `false` is `auto` | `auto` |
-| `linear_type` | `--linear-type` with `auto\|i8\|raw` or module assignments such as `dit=i8` | `auto` (currently equivalent to `raw`) |
+| `linear_type` | `--linear-type` with `auto\|i8\|raw` or module assignments such as `dit=i8` | `auto` (converts scaled FP8 diffusion weights to INT8 on CUDA, otherwise `raw`) |
 
 The context accepts a thread count from 1 to 4096 and boolean strings such as
 `"on"` and `"off"`. Changing threading, placement or weight-loading options

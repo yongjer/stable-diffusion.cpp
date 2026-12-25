@@ -73,6 +73,7 @@ static String2TensorStorage prefixed_tensors(const String2TensorStorage& source,
 
 void ModelLoader::rebuild_catalog() {
     tensor_storage_map.clear();
+    derived_i8_linears_.clear();
     metadata_.clear();
     for (const auto& file : files_) {
         if (file.scope != FileScope::Catalog)

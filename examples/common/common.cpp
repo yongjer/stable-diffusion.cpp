@@ -691,7 +691,7 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--linear-type",
-         "auto|i8|raw or module assignments, e.g. dit=i8 or i8,te=raw. Default: auto (currently equivalent to raw)",
+         "auto|i8|raw or module assignments, e.g. dit=i8 or i8,te=raw. Default: auto (converts scaled FP8 diffusion weights to INT8 on CUDA, otherwise raw)",
          [this](int argc, const char** argv, int index) {
              if (++index >= argc || argv[index][0] == '\0') {
                  LOG_ERROR("--linear-type requires auto, i8, raw, or module assignments");

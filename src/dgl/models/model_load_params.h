@@ -46,6 +46,7 @@ namespace sd::dgl::models {
         AttnType fallback_attn_type   = AttnType::Auto;
         OperatorMode conv_direct_mode = OperatorMode::Auto;
         bool linear_i8                = false;
+        bool linear_raw               = false;
         float conv_scale              = 0.f;
         float linear_scale            = 0.f;
         float attn_scale              = 0.f;

@@ -69,6 +69,7 @@ namespace sd::dgl {
         read_attn_type(args, params);
         params.conv_direct_mode = modes.at(trim(get_string(args, "conv_direct_mode")));
         params.linear_i8        = get_string(args, "linear_type") == "i8";
+        params.linear_raw       = get_string(args, "linear_type") == "raw";
         params.conv_scale       = float(get_number(args, "conv_scale"));
         params.linear_scale     = float(get_number(args, "linear_scale"));
         params.attn_scale       = float(get_number(args, "attn_scale"));
@@ -104,6 +105,7 @@ namespace sd::dgl {
             {"fallback_attn_type", int(params.fallback_attn_type)},
             {"conv_direct_mode", int(params.conv_direct_mode)},
             {"linear_i8", params.linear_i8},
+            {"linear_raw", params.linear_raw},
             {"conv_scale", params.conv_scale},
             {"linear_scale", params.linear_scale},
             {"attn_scale", params.attn_scale},

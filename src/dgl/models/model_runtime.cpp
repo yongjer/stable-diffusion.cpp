@@ -311,9 +311,9 @@ namespace sd::dgl::models {
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
         model_.model_weights->set_layer_split(true, module_backends);
-        model_.eager_load_supported_          = false;
-        const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
-                                                backend_manager.params_backend_is_disk(module);
+        model_.eager_load_supported_     = false;
+        const bool params_follow_runtime = backend_manager.params_backend_follows_runtime(module) ||
+                                           backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();
         if (initial_params_backend == nullptr) {
             return false;
@@ -381,6 +381,14 @@ namespace sd::dgl::models {
 
         if (!configure_backends())
             return false;
+        // Row split has no INT8 path, and other backends would run INT8 layers on the CPU.
+        // The automatic mode converts only on CUDA, where INT8 was measured against FP8.
+        const auto backend      = backend_for();
+        const bool i8_requested = params.linear_i8 && (sd_backend_is(backend, "ROCm") || sd_backend_is(backend, "MUSA") || sd_backend_is(backend, "Vulkan"));
+        if (module == SDBackendModule::DIFFUSION && backend_manager.runtime_backends(module).size() == 1 && !params.linear_raw &&
+            (sd_backend_is(backend, "CUDA") || i8_requested)) {
+            loader.set_f8_linears_to_i8(true);
+        }
         return model_.model_weights->set_loader(std::move(loader)) && rebuild();
     }
 
@@ -433,7 +441,7 @@ namespace sd::dgl::models {
     SDAttentionType ModelRuntime::attention_type_for() {
         const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
                                component == ModelComponent::AnimateDiff;
-        auto type            = params.attn_type;
+        auto type = params.attn_type;
         if (!diffusion && is_diffusion_attention(type))
             type = params.fallback_attn_type;
         switch (type) {

@@ -6,7 +6,6 @@
 #include <unordered_set>
 #include <utility>
 
-
 #include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 
@@ -30,10 +29,14 @@ namespace sd::weights {
     // ZIP entries can expand beyond a tensor's raw size, so they use the normal reader.
     static size_t file_prefetch_scratch(const TensorState& state) {
         constexpr size_t max_conversion_bytes = 256 * 1024 * 1024;
-        size_t largest = 0;
+        size_t largest                        = 0;
         for (const auto& source : state.sources) {
             if (source.index_in_zip >= 0)
                 return SIZE_MAX;
+            if (source.f8_to_i8) {
+                // The scales come with the rows. Loading them alone would convert the whole weight.
+                return state.tensor->type == GGML_TYPE_I8 ? static_cast<size_t>(source.nbytes()) * 3 : SIZE_MAX;
+            }
             if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64)
                 continue;
             largest = std::max(largest, static_cast<size_t>(std::max(source.nbytes(), source.nbytes_to_read())));
@@ -49,7 +52,7 @@ namespace sd::weights {
 
     static ggml_backend_buffer_type_t prefetch_device_buffer_type(ggml_backend_t backend) {
         const auto device = backend ? ggml_backend_get_device(backend) : nullptr;
-        const auto host = sd_backend_dev_host_buffer_type(device);
+        const auto host   = sd_backend_dev_host_buffer_type(device);
         if (!host || !ggml_backend_buft_is_host(host))
             return nullptr;
         const auto type = ggml_backend_get_default_buffer_type(backend);
@@ -95,7 +98,9 @@ namespace sd::weights {
     }
 
     std::vector<PrefetchCandidate> Residency::prefetch_candidates(
-        const std::vector<TensorState*>& states, bool files_only, bool model) const {
+        const std::vector<TensorState*>& states,
+        bool files_only,
+        bool model) const {
         ggml_backend_t compute_backend = nullptr;
         bool async                     = false;
         bool async_file_upload         = false;
@@ -121,11 +126,11 @@ namespace sd::weights {
                 continue;
 
             // Both members of a merged INT8 pair must upload with the same epoch.
-            const bool pair     = has_lora_int8_pair(*state);
-            auto* partner       = state->lora_int8_partner;
-            const bool cached   = reusable_lora_weight(*state) &&
-                                  (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
-                                             !partner->pin_count() && !prefetcher_.contains(partner)));
+            const bool pair   = has_lora_int8_pair(*state);
+            auto* partner     = state->lora_int8_partner;
+            const bool cached = reusable_lora_weight(*state) &&
+                                (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
+                                           !partner->pin_count() && !prefetcher_.contains(partner)));
             if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
                 PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
                 if (cached)
@@ -137,7 +142,7 @@ namespace sd::weights {
                     storage = PrefetchPublication::ReadAheadOnly;
                 const bool can_adopt = storage != PrefetchPublication::ReadAheadOnly;
                 const size_t bytes   = file_prefetch_bytes(*state);
-                const int threads = std::clamp(state->resource->n_threads_, 1, 4);
+                const int threads    = std::clamp(state->resource->n_threads_, 1, 4);
                 PrefetchPlan::Entry entry{state, PrefetchSource::File, !model && async_file_upload && can_adopt, storage};
                 entry.read.threads = threads;
                 if (model) {
@@ -154,8 +159,7 @@ namespace sd::weights {
     }
 
     // A lower bound for speculative model reads and fragmented Vulkan uploads.
-    static bool component_exceeds_budget(const WeightStore& store, const TensorState& first,
-                                         size_t host_bytes, size_t device_bytes) {
+    static bool component_exceeds_budget(const WeightStore& store, const TensorState& first, size_t host_bytes, size_t device_bytes) {
         const bool offloaded = sd_backend_is_cpu(home_backend(first));
         if (!host_bytes || (!offloaded && !device_bytes))
             return false;
@@ -173,7 +177,8 @@ namespace sd::weights {
     }
 
     PrefetchPlan Residency::plan_prefetch(
-        const std::vector<ggml_tensor*>& tensors, bool files_only) const {
+        const std::vector<ggml_tensor*>& tensors,
+        bool files_only) const {
         // Distant segments only need file reads. Avoid displacing the current segment's
         // resolved states when all their weights already have a copy.
         if (files_only && std::all_of(tensors.begin(), tensors.end(), [&](const auto* tensor) {
@@ -210,14 +215,14 @@ namespace sd::weights {
             file_budget += std::min(prefetcher_.spare_host_bytes(), MAX_WEIGHT_BLOCK_BYTES - file_budget);
         if (files_only && streaming && file_budget < MAX_WEIGHT_BLOCK_BYTES)
             return {};
-        const bool host_upload = streaming && std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
+        const bool host_upload  = streaming && std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
                                      return candidate.entry.early_upload && candidate.entry.publication == PrefetchPublication::HostStorage;
                                  });
         const bool reclaim_host = !files_only && host_upload && max_ram_bytes_ && file_budget < MAX_WEIGHT_BLOCK_BYTES;
         if (reclaim_host)
             file_budget = std::min(max_ram_bytes_, MAX_WEIGHT_BLOCK_BYTES);
-        const auto limit = (!streaming || host_upload) && sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX;
-        auto info = plan_prefetch_batch(candidates, file_budget, limit);
+        const auto limit  = (!streaming || host_upload) && sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX;
+        auto info         = plan_prefetch_batch(candidates, file_budget, limit);
         info.reclaim_host = reclaim_host && info.file_publication == PrefetchPublication::HostStorage;
         // Fragmented Vulkan allocations can serialize later uploads when no
         // exact-size staging block can be handed off. Other queues can overlap
@@ -358,13 +363,13 @@ namespace sd::weights {
         if (buffer && !device.file_upload && sd_backend_is(request.compute_backend, "CUDA") && resolve(device.protected_params, states)) {
             const size_t padded = compute_backend_alloc_size(states, false);
             const size_t extra  = padded - std::min(padded, buffer->bytes);
-            const auto& blocks = store_.compute_blocks();
+            const auto& blocks  = store_.compute_blocks();
             if (extra && extra <= padded / 4 && extra <= SIZE_MAX - request.pending_allocation_bytes &&
                 padded <= std::min(MAX_WEIGHT_BLOCK_BYTES, ggml_backend_buft_get_max_size(buffer->type)) &&
                 (extra <= buffer->bytes / 64 || std::any_of(blocks.begin(), blocks.end(), [&](const auto& block) {
-                    return block->buffer && ggml_backend_buffer_get_type(block->buffer) == buffer->type &&
-                           ggml_backend_buffer_get_size(block->buffer) == padded;
-                }))) {
+                     return block->buffer && ggml_backend_buffer_get_type(block->buffer) == buffer->type &&
+                            ggml_backend_buffer_get_size(block->buffer) == padded;
+                 }))) {
                 request.pending_allocation_bytes += extra;
                 buffer->bytes = padded;
             }

@@ -36,6 +36,7 @@ struct TensorStorage {
     int w4_convrot_kind         = 0;
     bool int8_convrot           = false;
     int int8_convrot_group_size = 0;
+    bool f8_to_i8               = false;  // rows or row scales that the loader derives from an FP8 weight
     int64_t ne[SD_MAX_DIMS]     = {1, 1, 1, 1, 1};
     int n_dims                  = 0;
 
