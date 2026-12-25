@@ -75,8 +75,38 @@ namespace SD_CUDA_NAMESPACE {
             d = index == 0 ? -d : d;
             return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
         }
+        template <typename T>
+        struct RowInput {
+            const T* values;
+            int64_t stride;
+            float scale;
+
+            __device__ __forceinline__ float operator()(int64_t row, int64_t col) const {
+                const float value = values[row * stride + col];
+                return value * scale;
+            }
+        };
+        // Columns of an existing tensor followed by the SwiGLU of two others.
+        struct ConcatSwigluInput {
+            const float* prefix;
+            const float* gate;
+            const float* up;
+            int64_t prefix_cols, prefix_stride, stride;
+
+            __device__ __forceinline__ float operator()(int64_t row, int64_t col) const {
+                float value;
+                if (col < prefix_cols) {
+                    value = prefix[row * prefix_stride + col];
+                } else {
+                    const int64_t i = row * stride + col - prefix_cols;
+                    const float x   = gate[i];
+                    value           = __fmul_rn(x / (1.0f + expf(-x)), up[i]);
+                }
+                return value * (1.0f / 16.0f);
+            }
+        };
         template <typename Input>
-        static __global__ void quantize_convrot(const Input* src, int8_t* dst, float* scales, int64_t k, int64_t rows, int64_t dst_stride, float src_scale) {
+        static __global__ void quantize_convrot(Input input, int8_t* dst, float* scales, int64_t k, int64_t rows, int64_t dst_stride) {
             constexpr int group_size = 256;
             const int64_t row        = blockIdx.x;
             const int tid            = threadIdx.x;
@@ -84,8 +114,7 @@ namespace SD_CUDA_NAMESPACE {
                 return;
             extern __shared__ float values[];
             __shared__ float maxima[32];
-            const Input* src_row = src + row * k;
-            int8_t* dst_row      = dst + row * dst_stride;
+            int8_t* dst_row = dst + row * dst_stride;
             float local_max = 0.0f;
             {
                 const int lane = tid % 32;
@@ -93,9 +122,7 @@ namespace SD_CUDA_NAMESPACE {
                     float v[8];
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        const int64_t i   = group * group_size + j * 32 + lane;
-                        const float value = src_row[i];
-                        v[j]              = value * (src_scale / 16.0f);
+                        v[j] = input(row, group * group_size + j * 32 + lane);
                     }
                     // One logical warp owns H256, keeping every butterfly in registers.
 #pragma unroll
@@ -124,7 +151,7 @@ namespace SD_CUDA_NAMESPACE {
                         const float a = v[j], b = v[j + 2], c = v[j + 4], d = v[j + 6];
 #pragma unroll
                         for (int t = 0; t < 4; ++t) {
-                            const float rot = convrot_h4_cuda(a, b, c, d, t);
+                            const float rot                                      = convrot_h4_cuda(a, b, c, d, t);
                             values[group * group_size + (j + 2 * t) * 32 + lane] = rot;
                             local_max                                            = fmaxf(local_max, fabsf(rot));
                         }
@@ -871,8 +898,8 @@ namespace SD_CUDA_NAMESPACE {
             const bool fresh_output = !dst->data && !dst->buffer && !dst->view_src &&
                                       (dst->op == GGML_OP_CUSTOM || dst->op == GGML_OP_CONCAT ||
                                        (dst->op == GGML_OP_GLU && !dst->src[1]));
-            p->output               = fresh_output || (p->gemm && p->kind == SWIGLU_QUANTIZE) ? SIZE_MAX : reserve(total, ggml_nbytes(dst));
-            *workspace              = total;
+            p->output  = fresh_output || (p->gemm && p->kind == SWIGLU_QUANTIZE) ? SIZE_MAX : reserve(total, ggml_nbytes(dst));
+            *workspace = total;
             return GGML_STATUS_SUCCESS;
         }
         static void destroy(void* state, void*) {
@@ -1131,10 +1158,10 @@ namespace SD_CUDA_NAMESPACE {
             auto* output        = static_cast<int8_t*>(dst->data);
             const size_t shared = size_t(k) * sizeof(float);
             if ((padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success) ||
-                (shared >= (48 << 10) && cuda_set_shared_memory(quantize_convrot<half>, int(shared)) != cuda_success))
+                (shared >= (48 << 10) && cuda_set_shared_memory(quantize_convrot<RowInput<half>>, int(shared)) != cuda_success))
                 return GGML_STATUS_FAILED;
-            quantize_convrot<half><<<unsigned(rows), 256, shared, stream>>>(reinterpret_cast<const half*>(scratch + p.output), output,
-                                                                            reinterpret_cast<float*>(output + k * padded), k, rows, k, 1.f / sd_cuda_i8_half_scale);
+            const RowInput<half> source{reinterpret_cast<const half*>(scratch + p.output), k, 1.f / sd_cuda_i8_half_scale / 16.f};
+            quantize_convrot<<<unsigned(rows), 256, shared, stream>>>(source, output, reinterpret_cast<float*>(output + k * padded), k, rows, k);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
 #endif
@@ -1162,7 +1189,7 @@ namespace SD_CUDA_NAMESPACE {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (!configured[p.device.device]) {
-                        auto error = cuda_set_shared_memory(quantize_convrot<float>, int(p.device.shared_memory - 128));
+                        auto error = cuda_set_shared_memory(quantize_convrot<RowInput<float>>, int(p.device.shared_memory - 128));
                         if (error != cuda_success)
                             return error;
                         configured[p.device.device] = true;
@@ -1170,7 +1197,7 @@ namespace SD_CUDA_NAMESPACE {
                 }
                 // Keep 256 threads for large K (e.g. 10240) so two CTAs stay resident per SM on Ada.
                 int threads = p.k <= 1024 ? 128 : 256;
-                quantize_convrot<float><<<unsigned(p.rows), threads, shared, stream>>>(src, dst, scales, p.k, p.rows, p.k, 1.f);
+                quantize_convrot<<<unsigned(p.rows), threads, shared, stream>>>(RowInput<float>{src, p.k, 1.f / 16.f}, dst, scales, p.k, p.rows, p.k);
             } else {
                 const int64_t groups = p.k / 256, total_groups = p.rows * groups;
                 convrot_group_amax_i8_cuda<<<unsigned(total_groups), 64, 0, stream>>>(ConvrotInput{src}, partial, p.k, groups, total_groups);
@@ -1179,6 +1206,62 @@ namespace SD_CUDA_NAMESPACE {
             }
             return cuda_last_error();
         }
+#ifdef SD_CUDA_I8_CUTLASS
+        // Single-stream blocks feed concat(attention, SwiGLU(mlp)) to one linear layer. Reading both
+        // sources directly avoids writing the activation twice before it is quantized.
+        static int concat_swiglu_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (fusion_disabled() || first + 2 >= ggml_graph_n_nodes(g))
+                return 0;
+            const auto* glu    = ggml_graph_node(g, first);
+            const auto* concat = ggml_graph_node(g, first + 1);
+            const auto* quant  = ggml_graph_node(g, first + 2);
+            int group          = 0;
+            if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] || concat->op != GGML_OP_CONCAT ||
+                concat->op_params[0] != 0 || concat->src[1] != glu || concat->src[0] == glu || quant->src[0] != concat ||
+                !sd_ggml_convrot_describe(quant, &group) || group != 256 || !convrot_supports(device, quant, nullptr))
+                return 0;
+            const auto* prefix = concat->src[0];
+            const auto* mlp    = glu->src[0];
+            for (const auto* tensor : {prefix, mlp, glu, concat}) {
+                if (tensor->type != GGML_TYPE_F32 || tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->nb[0] != sizeof(float) ||
+                    tensor->nb[1] % sizeof(float) || !aligned(tensor))
+                    return 0;
+            }
+            return size_t(quant->ne[0]) * sizeof(float) + 128 <= cuda_device_info(device).shared_memory ? 3 : 0;
+        }
+        static ggml_status concat_swiglu_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context))
+                return GGML_STATUS_FAILED;
+            const auto* prefix = nodes[1]->src[0];
+            const auto* mlp    = nodes[0]->src[0];
+            auto* output       = static_cast<int8_t*>(nodes[2]->data);
+            const bool swapped = nodes[0]->op_params[1] != 0;
+            const int64_t k = nodes[2]->ne[0], rows = ggml_nrows(nodes[1]);
+            const int64_t half = mlp->ne[0] / 2, padded = (rows + 3) / 4 * 4;
+            const auto* values  = static_cast<const float*>(mlp->data);
+            const size_t shared = size_t(k) * sizeof(float);
+            auto stream         = static_cast<CUDAStream>(context.stream);
+            const ConcatSwigluInput input{static_cast<const float*>(prefix->data), values + (swapped ? half : 0), values + (swapped ? 0 : half),
+                                          prefix->ne[0], int64_t(prefix->nb[1] / sizeof(float)), int64_t(mlp->nb[1] / sizeof(float))};
+            {
+                static std::mutex mutex;
+                static std::unordered_map<int, bool> configured;
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!configured[context.device]) {
+                    const auto info = cuda_device_info(ggml_backend_get_device(execution->backend));
+                    if (cuda_set_shared_memory(quantize_convrot<ConcatSwigluInput>, int(info.shared_memory - 128)) != cuda_success)
+                        return GGML_STATUS_FAILED;
+                    configured[context.device] = true;
+                }
+            }
+            if (padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success)
+                return GGML_STATUS_FAILED;
+            quantize_convrot<<<unsigned(rows), k <= 1024 ? 128 : 256, shared, stream>>>(input, output, reinterpret_cast<float*>(output + k * padded), k, rows, k);
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+#endif
         template <bool Dequantize>
         static __global__ void gated_activation(const float* src, const float* xs, const float* ws, float* dst, int64_t n, int64_t rows, bool situ) {
             const int64_t i    = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1577,6 +1660,14 @@ namespace SD_CUDA_NAMESPACE {
         desc.optimize = sd_i8_cuda::residual_optimize;
         desc.prepare  = sd_i8_cuda::residual_prepare;
         desc.execute  = sd_i8_cuda::residual_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        desc             = {};
+        desc.abi_version = GGML_EXT_ABI_VERSION;
+        desc.name        = "sd.quantize_i8_convrot.concat_swiglu.cuda.v1";
+        desc.op          = GGML_OP_GLU;
+        desc.priority    = 260;
+        desc.match       = sd_i8_cuda::concat_swiglu_match;
+        desc.execute     = sd_i8_cuda::concat_swiglu_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
