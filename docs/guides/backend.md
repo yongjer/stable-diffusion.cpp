@@ -187,10 +187,11 @@ accepted, subject to the byte checks and configured budgets. Other backends use
 the cap instead of treating such reports as zero free memory. These estimates
 can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
 Multi-GPU layer splitting can plan using the devices' total capacities when
-their current free memory does not leave room for the layout. Required
-allocations within the configured VRAM limit are attempted if the
-estimate still falls short. The warning includes the estimated budget and the
-tracked weight and runtime allocations.
+their current free memory does not leave room for the layout. If the estimate
+still falls short after reclamation, LoRA merging retries with fewer targets
+per graph or fewer weights held on the device. For ordinary weight loads and
+the final attempt to merge a single target and its optional scale, the runtime
+logs a warning and tries the allocation if it fits the configured VRAM limit.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
@@ -223,7 +224,11 @@ components to another GPU even when a split layout would fit; use
 For example, a diffusion model whose full weights exceed the main GPU's budget
 keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
 segmentation then loads the required weights for each segment.
-`--disable-segmented-compute` still disables segmentation. Actual segment weights,
+`--segmented-compute off` disables segmentation, while
+`--segmented-compute on` selects the segmented plan even when the whole
+graph fits in device memory. `on` has no effect — execution remains
+monolithic — when the graph has no valid multi-segment cut plan, on CPU, or
+in a multi-backend session. Actual segment weights,
 compute buffers and caches must fit in device memory and within any configured
 VRAM limit. Auto-fit does not change a component to CPU computation solely because
 its full weights exceed VRAM.
@@ -244,7 +249,7 @@ sd-cli -m model.safetensors -p "a cat" --conv-direct off,diffusion=on
 
 
 - `on` requests direct 2D and 3D convolution.
-- `off` uses the existing im2col-based convolution paths.
+- `off` prefers the im2col-based convolution paths.
 - `auto` first checks support for a representative F16-weight/F32-input direct
   convolution graph. Vulkan then benchmarks direct convolution against im2col
   using two small shapes per dimension, with warmup, output validation, and five
@@ -264,9 +269,16 @@ These are backend-level defaults. GGML still chooses the actual kernel based on
 weight type, shape, and hardware; enabling direct convolution does not guarantee
 that every operation uses implicit GEMM. The CUDA-family implicit GEMM paths
 require F16 weights and can use ordinary direct kernels for other cases.
-For 3D convolution, a supported direct kernel is also used as a fallback when
-the im2col decomposition is unsupported for the actual tensor sizes, including
-when an intermediate reshape or matrix multiplication exceeds backend limits.
+For standard 2D and 3D convolutions, the runner checks the full im2col graph,
+including the matrix multiplication, against the backend's limits. If the graph
+is unsupported, it tries a supported direct kernel even with `off` or a failed
+`auto` probe. A 3D im2col path requiring F32 accumulation skips this switch.
+
+If the full convolution is still unsupported, the runner tries smaller strips
+of output rows. Each strip includes the input rows needed by its kernel. This
+keeps normalization and attention on the full feature map. Joining the strips
+can still run on the CPU if the full output exceeds a backend limit. If a strip
+cannot run even at one output row, ggml schedules the original convolution.
 This option does not change the separately created image upscaler context.
 
 Repeating `--conv-direct` replaces the previous assignment string. Existing
@@ -288,9 +300,9 @@ to `auto`:
 | --- | --- |
 | `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
-| `sage` | Automatically select the highest supported [SageAttention](sage_attention.md) version per CUDA or HIP diffusion device. |
+| `sage` | Automatically select the highest natively accelerated [SageAttention](sage_attention.md) version per CUDA, HIP or Vulkan diffusion device. |
 | `sage1`, `sage2`, `sage2++`, `sage3` | Require a specific [SageAttention version](sage_attention.md) on every diffusion device. |
-| `int8` (alias `i8`) | CUDA or HIP [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `int8` (alias `i8`) | CUDA, HIP or Vulkan [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
 | `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
 | `off` | Ordinary attention. |
@@ -312,7 +324,7 @@ last setting for the same module or default wins. All SageAttention modes, `int8
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
 as `te=sol` are rejected. Layers that SageAttention or `int8` cannot handle use flash
-attention. Both require a supported CUDA or HIP device. The local window attention of the RelayVSR
+attention. Both require a supported CUDA, HIP or Vulkan device. The local window attention of the RelayVSR
 diffusion model keeps its dedicated CUDA window kernel under all SageAttention modes and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device

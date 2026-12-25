@@ -41,8 +41,11 @@ These modes require patched GGML and kernels compiled for your GPU. CUDA
 requires Toolkit 12 or newer. HIP supports `sage` and `int8` on RDNA3, RDNA3.5
 and RDNA4 for unmasked attention with head dimensions up to 128. See the
 [HIP support table](sage_attention.md#hip) for version requirements.
+[Vulkan](sage_attention.md#vulkan) supports `sage`, `sage1`, `sage2`, `sage2++` and `int8` for the
+same layer shapes on devices with compatible INT8 and FP16 cooperative matrices.
+`sage2` and `sage2++` additionally require native FP8 matrix operations.
 
-| CLI option | Minimum NVIDIA GPU | When to try it |
+| CLI option | Minimum CUDA GPU | When to try it |
 | --- | --- | --- |
 | `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128. Selects the highest supported [SageAttention version](sage_attention.md). |
 | `--attn-type int8` or `--attn-type i8` | SM75 | Head dimensions up to 256, including layers with supported additive masks |
@@ -62,7 +65,7 @@ fallback path.
 
 Attention quantization is independent of weight quantization. Use `sage1`,
 `sage2`, `sage2++` or `sage3` to force a version. SageAttention3 uses NVFP4
-for both matrix products on supported Blackwell GPUs. Earlier versions use
+for both matrix products on supported CUDA Blackwell GPUs. Earlier versions use
 INT8 queries and keys with FP16 or FP8 probabilities and values.
 INT8 attention uses 8-bit probabilities and values with INT32 accumulation.
 On CUDA it can skip fully masked blocks of 64 keys. See the
@@ -197,10 +200,6 @@ upstream ggml builds.
 decodes the whole clip by default and supports opt-in spatial and block-aligned
 temporal tiling. Tiling may affect output quality.
 
-## Offload weights to the CPU to save VRAM without reducing generation speed.
-
-Using `--offload-to-cpu` allows you to offload weights to the CPU, saving VRAM without reducing generation speed.
-
 ## Use params backend to reduce VRAM or RAM usage.
 
 `--params-backend` controls where model parameters are kept. If it is not set, parameters are kept on the `--backend` device, and weights that do not fit move to RAM, then disk. See [weight residency](backend.md#weight-residency).
@@ -235,7 +234,9 @@ See [backend selection](./backend.md) for full syntax.
 
 ## Run models that don't fit in VRAM (automatic segmented execution).
 
-`--offload-to-cpu` keeps the source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
+No flag is required. By default, auto-fit keeps the weights that fit on the GPU and stores the rest in RAM, and automatic graph-cut execution loads each segment's weights as needed. See [weight residency](backend.md#weight-residency).
+
+`--offload-to-cpu` (or `--params-backend cpu`) instead keeps all source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
 
 On CUDA and HIP, the runner registers CPU weight buffers for asynchronous
 transfer when it needs them. If registration runs out of memory, the runner
@@ -253,7 +254,7 @@ copy. The runner queues the current segment's computation before filling the
 slots for the next segment. If it cannot allocate staging memory, uploads
 from pageable RAM may block.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom — or when `--segmented-compute on` is set — it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
 
 During segmented execution, `Weights ready` shows how far the graph can run
 in order with weights already prepared or available for compute. Each graph
@@ -290,11 +291,11 @@ weights and workspace still checks the managed budget.
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
 - `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
 - `--disable-prefetch` disables asynchronous weight prefetch while retaining synchronous loading, eviction, and segmented execution.
-- `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
+- `--segmented-compute auto|on|off` (default `auto`) controls segmented execution: `auto` preserves the memory-based selection, `on` runs graphs with cut markers segment by segment even when the whole graph fits in memory, and `off` forces monolithic graph execution for diagnostics or compatibility. Each segment is a separate GPU submission, which may help long-running jobs (for example multi-megapixel diffusion steps on AMD Vulkan) stay under driver watchdog timeouts, but does not guarantee it — an individual segment may still exceed the timeout, and raising the driver timeout remains an alternative; `on` can be slower than monolithic execution. `on` selects a segmented plan only when a valid multi-segment cut plan exists, execution is on a device rather than CPU, and the session uses a single backend; otherwise execution remains monolithic.
 
 Single-device monolithic execution also reclaims unpinned weight replicas before
 loading weights or allocating compute workspace, including graphs without cut
-markers and runs with `--disable-segmented-compute`. It still respects the managed
+markers and runs with `--segmented-compute off`. It still respects the managed
 device budget and fails if the graph cannot fit after reclamation.
 
 Segment completion releases active workspace use while retaining the runner's
@@ -323,16 +324,16 @@ selects 4 GiB, subject to device limits. This is a soft chunk limit, not a reser
 or a change to `--max-vram`: a single oversized tensor or exhausting the allocator's
 chunk count can require a larger allocation, which may fail.
 
-The recommended shape for "biggest model my card can host" is:
+A model larger than VRAM runs with the default settings:
 
 ```shell
-sd-cli --diffusion-model flux1-dev.safetensors ... \
-       --offload-to-cpu --max-vram -1
+sd-cli --diffusion-model flux1-dev.safetensors ...
 ```
 
+Optional overrides:
 
-- `--offload-to-cpu`: params in RAM, staged as needed.
-- `--max-vram -1`: reserve about 1 GiB from the startup free-memory snapshot; live free memory can still lower the effective limit for every graph.
+- `--max-vram -1`: reserve about 1 GiB from the startup free-memory snapshot, for example to leave room for other applications; live free memory can still lower the effective limit for every graph.
+- `--offload-to-cpu`: keep all parameters in RAM from the start and stage them to the GPU as needed.
 
 Use `--params-backend diffusion=disk` instead when reducing system RAM residency is more important than avoiding repeated model-file reads.
 

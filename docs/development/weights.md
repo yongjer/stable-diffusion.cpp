@@ -220,6 +220,17 @@ release. The allocator also checks the decrease in tracked residency
 against the free space measured before reclaim. It subtracts growth of
 the idle buffer pool and still enforces the configured VRAM budget.
 
+New allocations normally leave 512 MiB free. For CUDA and Vulkan on
+Windows and AMD Vulkan on Linux, discrete GPUs reporting at least 8 GiB
+of total memory leave room for a full 1 GiB staging block. The threshold
+uses device capacity, independent of the configured
+VRAM limit. A split allocation uses the larger margin only if every
+participating device qualifies. Fully reused buffers need no extra space.
+On a single qualifying AMD Vulkan device, prefetch requests for blocks
+larger than 512 MiB also cap residency at device capacity minus two
+blocks (up to 2 GiB of headroom). This covers concurrent uploads even
+when the requested allocation can be reused.
+
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
 
@@ -232,7 +243,8 @@ the upload to the reader. This keeps distant read-ahead batches pageable.
 On Linux with the bundled HIP backend, registered weights are copied by a
 kernel on the upload stream. This avoids stale SDMA reads observed when
 registered pages migrated during a transfer. Aligned prefetch copies start
-with one workgroup to limit interference with concurrent attention. Each
+with one 128-thread workgroup. Each thread reads two 16-byte vectors
+before storing them to limit interference with concurrent attention. Each
 device times three pairs of transfers of at least 16 MiB, alternating
 one and two workgroups. It switches to two if throughput improves by more
 than 20% in at least two pairs. The queue checks completed timings on later
@@ -307,11 +319,14 @@ It marks a target as planned only after queuing the first batch, so a later
 attempt can retry if no batch fit. Batches share detached loaders within a plan.
 Only the execution thread changes phase records and job lists. Planning
 charges the managed weight budget for buffers and conversion scratch.
-The single file reader checks system memory and converts that charge into
+The model reader checks system memory and converts that charge into
 a reservation for pending pages under the same lock used for foreground
 capacity checks. It then allocates the batch and reads into it. A failed
 allocation or read releases its reservations. Completing the ticket publishes
-the result to the execution thread.
+the result to the execution thread. A model batch destined for non-AMD
+Vulkan host storage can be read directly into that buffer.
+This avoids copying the same weights into temporary host staging slots
+on every denoising step. Allocation can fall back to pageable RAM.
 
 Queued reads can continue across graph teardown. When the first segment
 of the target phase starts, it cancels batches still waiting in the queue.
@@ -329,7 +344,7 @@ stalling on unrelated I/O. Only required allocations can wait for a
 running model read. Phase advancement discards unused batches after their
 target phase and run teardown clears all remaining model jobs.
 
-The reader takes queued segment batches before model batches
+Each reader takes queued segment batches before model batches
 and preserves FIFO order within each priority. It uses snapshots
 of source metadata. Each read batch can use up to 1 GiB including reader
 scratch and up to four configured loader threads. Read-ahead can overlap
@@ -354,6 +369,9 @@ Integrated GPUs and backends without ordered submissions can still upload
 ahead and wait on the host for file transfers to finish.
 
 Model read-ahead and segment read-ahead can each hold part of a segment.
+On CUDA, when a CPU parameter batch overlaps a pending read for the same segment,
+the scheduler promotes the completed host reads before planning the upload.
+This allows the segment to reuse a single device block.
 For Vulkan device parameter storage, normal preparation can combine both sets of
 weights into one allocation. This preserves the block sizes that later uploads
 can reuse after eviction. If the component's raw weights alone exceed the
@@ -361,11 +379,71 @@ combined explicit RAM and VRAM limits, early file uploads take priority.
 This check only guides scheduling. Actual allocations still go through the
 normal memory budget checks.
 
+On discrete GPUs with ordered submissions, fully uploadable segment batches
+without LoRA can alternate detached reads between two queues regardless of
+the configured memory limits. Reads that share a model loader stay on one
+queue. With an explicit RAM budget, speculative next-model reads yield
+when the remaining space is at most 2 GiB or the current
+component exceeds its storage budget. CPU-offloaded originals count
+against RAM alone. Multithreaded segment reads use a separate file stream
+per worker so the OS can track read-ahead independently. Single-threaded
+segment reads can use a temporary read-only mapping.
+On Linux these mappings ignore `SD_MMAP_FLAGS` so that
+reading one segment does not preload or evict
+the entire file. A failed mapping falls back to ordinary file reads.
+
+After a successful streaming upload, the segment can adopt the host or
+device buffer as parameter storage. The retention policy leaves room for
+two file batches, up to half the RAM budget. When another original would
+consume that space, the segment keeps only the compute copy. Reloaded
+device weights also stay in reusable compute blocks so eviction can hand
+their allocations directly to later uploads.
+Unused host buffers return to a pool with their registrations. The pool
+holds at most two full batches' worth of idle buffers. Idle buffers
+still count against the RAM limit and can be reclaimed before active
+prefetches. The pool is cleared at phase changes and teardown.
+
+On AMD Vulkan, if the host pool has buffers from the previous pass,
+the first segment schedules the next segment as usual and queues up to
+two more streaming reads. The next segment resumes normal read-ahead
+so the CPU can allocate more buffers while the GPU computes.
+
+An upload can also reuse an evicted device block after its last reader finishes.
+On discrete Vulkan devices with a buffer pool, the scheduler can reclaim an
+evicted storage allocation of the requested size through the pool before
+checking capacity again. Staging allocations use a direct handoff.
+If the next segment already has a streaming upload and the following
+batch is ready, the scheduler can reserve a second upload. This lets
+a slow copy span two compute windows without canceling the first upload.
+On HIP the two file readers share the resident weights' upload queue so
+concurrent copy kernels do not compete for PCIe bandwidth. The second
+upload can also use weights already in RAM if a suitable device buffer
+is available.
+Quantized file uploads use fresh device blocks because binding a tensor
+can initialize its padding before the upload starts. On AMD Vulkan, CPU
+parameters normally stay pageable to limit GTT use. Streaming uploads
+from those buffers use the transfer queue's bounded host staging slots.
+
+When a device weight can move to RAM, idle buffers and cancelable model
+reads can give up their reservations to make room. For unmodified device
+parameters eligible for streaming, the move leaves room for both file
+readers and one upload source. Its size estimate uses the block being
+moved, capped at one read batch. The total reserve stays within half
+the configured RAM budget.
+
+The opening segments of a repeated graph have little preceding compute
+to hide an upload.
+During speculative buffer handoff, CUDA and Vulkan leave the first four
+segments as fallback eviction candidates. HIP and AMD Vulkan use the
+first eight to cover setup segments that later passes can skip.
+Required allocations can still reclaim these blocks.
+
 When a batch reaches the next segment, the execution thread can allocate
 its device destination if the upload path supports the host buffer and capacity permits.
 If the read has finished, the execution thread queues the upload. On Vulkan
-it submits the ready batch with the current segment's compute work, after
-setting up later read-ahead buffers. If the read is still pending, the
+it submits a ready file batch with the current segment's compute work.
+Uploads from resident weights follow the compute submission so the current
+segment need not wait for the next segment's transfer. If a file read is still pending, the
 reader queues the upload when the read completes, then starts the next read.
 Reclaim can release a speculative device allocation while keeping its host
 batch available for the segment.
@@ -421,6 +499,21 @@ request can release the request's own weights when the plan counts their reload
 bytes, so loading and staging repeat until a pass leaves every weight in place.
 During a merge, only compute copies and in-place targets are pinned.
 
+On a single device, the graph-cut plan remembers the measured workspace
+size when the full graph exceeds the budget. On later steps with the same
+layout, the engine can go straight to segmented execution if that estimate
+still exceeds the current budget. Before running the full graph, the engine
+checks its workspace against the current tensor bindings.
+
+During tiled VAE decoding, HIP can reuse packed FP16 and BF16 weights
+across tiles on the same stream. The first tile identifies resident
+parameters used by fused projections with bias. The tile runner checks
+the additional buffer against the device budget without reclaiming other
+allocations. If it fits, the runner accounts for it alongside the tile
+canvas and frees it after the decode. Otherwise each projection packs
+its weights in graph scratch.
+The cache is skipped for temporal tiling and active weight adapters.
+
 For a single scheduler split that writes all outputs directly into the
 graph-cut cache, the CPU can submit the next segment before the GPU
 finishes the current one. The backend must explicitly support ordered
@@ -439,7 +532,13 @@ During a merge or on a version mismatch the runner keeps the leases until
 the segment finishes. Replacing or freeing storage waits for the last reader.
 On devices with separate host and device buffer types, an evicted compute
 copy can hand its buffer and any last-reader event to a pending upload of
-the same size and buffer type.
+the same size and buffer type. When a CUDA upload needs almost the entire
+segment, the planner reserves the full segment size if the extra space is
+at most 1/64 of the upload. If an existing staging block matches the
+full segment size and type, up to a quarter of that block can be padding.
+This lets partially resident layers reuse full-sized blocks. The device budget and
+the Windows host commit check include the padding. Only missing weights
+are transferred.
 
 Device-side event waits are a separate capability. The upload queue waits
 for the last reader before overwriting a buffer. For uploads from persistent
