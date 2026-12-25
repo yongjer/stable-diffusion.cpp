@@ -36,6 +36,19 @@ namespace sageattention {
 #define MMA_SV_N 16
 #define MMA_SV_K 32
 
+    // Channel absmax that V is scaled to before the E4M3 conversion. The smaller range keeps
+    // the FP16 instruction accumulator of SageAttention2++ finite.
+    __host__ __device__ __forceinline__ constexpr float fp8_value_max(bool pv_fp16_accu) {
+        return pv_fp16_accu ? 2.25f : 448.0f;
+    }
+
+    // Power of two applied to a channel of the staged FP16 output. The output of a channel is
+    // bounded by its V absmax up to the FP8 rounding error, so channels below 2^15 stay
+    // unscaled. Readers of the staged output divide by the same factor.
+    __device__ __forceinline__ float fp8_half_output_scale(float v_scale, bool pv_fp16_accu) {
+        return v_scale * fp8_value_max(pv_fp16_accu) > 32768.0f ? 1.0f / 65536.0f : 1.0f;
+    }
+
     template <uint32_t CTA_Q, uint32_t CTA_K, uint32_t WARP_Q, uint32_t WARP_K, uint32_t head_dim, DataType DTypeQK, QuantGranularity Q_GRAN, QuantGranularity K_GRAN, typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale = false, bool fuse_v_mean = false, bool use_pv_fp16_accu = false>
     __global__ void qk_int_sv_f8_attn_kernel(int8_t* __restrict__ Q, int8_t* __restrict__ K, int8_t* __restrict__ V, DTypeOut* __restrict__ O, float* __restrict__ Lse, float* __restrict__ Q_scale, float* __restrict__ K_scale, float* __restrict__ V_scale, float* __restrict__ V_mean, const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups, const uint32_t stride_bz_q, const uint32_t stride_seq_q, const uint32_t stride_h_q, const uint32_t stride_bz_k, const uint32_t stride_seq_k, const uint32_t stride_h_k, const uint32_t stride_bz_v, const uint32_t stride_h_v, const uint32_t stride_d_v, const uint32_t stride_bz_o, const uint32_t stride_seq_o, const uint32_t stride_h_o, float sm_scale) {
         // Keep unsupported device passes from parsing architecture-specific intrinsics.
@@ -496,6 +509,11 @@ namespace sageattention {
             for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
                 ((float2*)v_scale)[0] = *((float2*)(V_scale_base_ptr + fv * 16));
                 ((float2*)v_scale)[1] = *((float2*)(V_scale_base_ptr + fv * 16 + 8));
+                if constexpr (std::is_same<DTypeOut, half>::value) {
+#pragma unroll
+                    for (uint32_t i = 0; i < 4; ++i)
+                        v_scale[i] *= fp8_half_output_scale(v_scale[i], use_pv_fp16_accu);
+                }
 #pragma unroll
                 for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
                     RO[fq][fv][0] *= v_scale[0];
@@ -546,8 +564,12 @@ namespace sageattention {
                         for (uint32_t fv = 0; fv < num_tiles_v; ++fv) {
 #pragma unroll
                             for (uint32_t col = 0; col < 2; ++col) {
-                                const float* pair                                         = RO[fq][fv] + r * 2 + col * 4;
-                                *reinterpret_cast<float2*>(dst + fv * MMA_SV_N + col * 8) = __half22float2(__floats2half2_rn(pair[0], pair[1]));
+                                const float* pair = RO[fq][fv] + r * 2 + col * 4;
+                                float2 value      = __half22float2(__floats2half2_rn(pair[0], pair[1]));
+                                // Values beyond the FP16 range must not become infinite in the FP32 output.
+                                value.x                                                   = fabsf(value.x) <= 65504.0f ? value.x : pair[0];
+                                value.y                                                   = fabsf(value.y) <= 65504.0f ? value.y : pair[1];
+                                *reinterpret_cast<float2*>(dst + fv * MMA_SV_N + col * 8) = value;
                             }
                         }
                     }

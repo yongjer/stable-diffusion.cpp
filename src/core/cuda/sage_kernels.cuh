@@ -222,13 +222,31 @@ namespace sd_cuda::sage {
         return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
     }
 
+    // Undoes sageattention::fp8_half_output_scale in the staged output [batch][lq][hq][D].
+    struct StagedScale {
+        const float* v_scale = nullptr;  // null when the output is not scaled per channel
+        int lq               = 0;
+        int hq               = 0;
+        int hk               = 0;
+        int padded           = 0;
+        bool plus_plus       = false;
+
+        __device__ __forceinline__ float inverse(int64_t row, int head, int channel) const {
+            if (!v_scale)
+                return 1.0f;
+            const int64_t plane = row / lq * hk + head / (hq / hk);
+            return 1.0f / sageattention::fp8_half_output_scale(v_scale[plane * padded + channel], plus_plus);
+        }
+    };
+
     // Fused sage FP16 output -> H256 Hadamard rotation + per-row INT8 quantization.
     static __global__ void sage_output_convrot_h256(const half* __restrict__ input,
                                                     int8_t* __restrict__ dst,
                                                     float* __restrict__ scales,
                                                     int64_t k,
                                                     int64_t rows,
-                                                    float out_scale) {
+                                                    float out_scale,
+                                                    const StagedScale staged) {
         constexpr int group_size = 256;
         const int64_t row        = blockIdx.x;
         const int tid            = threadIdx.x;
@@ -248,7 +266,8 @@ namespace sd_cuda::sage {
             float v[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                v[j] = __half2float(src_row[group * group_size + j * 32 + lane]) * factor;
+                const int64_t column = group * group_size + j * 32 + lane;
+                v[j]                 = __half2float(src_row[column]) * factor * staged.inverse(row, int(column / staged.padded), int(column % staged.padded));
             }
 #pragma unroll
             for (int stride = 1; stride <= 4; stride *= 4) {
@@ -308,10 +327,12 @@ namespace sd_cuda::sage {
         }
     }
 
-    static __global__ void sage_output(const half* input, float* output, int head_dim, int padded, int count, float scale) {
+    static __global__ void sage_output(const half* input, float* output, int head_dim, int padded, int count, float scale, const StagedScale staged) {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < count)
-            output[i] = __half2float(input[size_t(i / head_dim) * padded + i % head_dim]) * scale;
+        if (i < count) {
+            const int row = i / head_dim, channel = i % head_dim;
+            output[i] = __half2float(input[size_t(row) * padded + channel]) * scale * staged.inverse(row / staged.hq, row % staged.hq, channel);
+        }
     }
 
     // Fixed +-1 diagonal of the Hadamard rotation; Q and K must use the same signs.
@@ -1119,7 +1140,7 @@ namespace sd_cuda::sage {
                                            p.rope.k_head_stride, p.rope.k_token_stride, p.rope.k_batch_stride,
                                            p.rope.rot_half, p.rope.eps_k, p.v, hk, lk,
                                            reinterpret_cast<float*>(data + work.stats), counters,
-                                           b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f};
+                                           b.k_mean, b.v_scale, sageattention::fp8_value_max(PLUS_PLUS)};
                 auto k_stats_v          = p.rope.f16 ? sage_rope_k_stats_v_128<half> : sage_rope_k_stats_v_128<float>;
                 k_stats_v<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
 
@@ -1145,11 +1166,11 @@ namespace sd_cuda::sage {
                 auto quantize_kv     = p.rope.f16 ? sage_rope_quantize_kv_128<half> : sage_rope_quantize_kv_128<float>;
                 quantize_kv<<<kv_blocks, 256, 0, stream>>>(qkv_args, kv_args);
             } else {
-                run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f);
+                run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, sageattention::fp8_value_max(PLUS_PLUS));
                 run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b);
             }
         } else {
-            run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f);
+            run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, sageattention::fp8_value_max(PLUS_PLUS));
             run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b);
         }
         auto launch = [&](auto* out) {
@@ -1315,7 +1336,10 @@ namespace sd_cuda::sage {
             return false;
         if (work.output == SIZE_MAX)
             return true;
-        const float scale = kernel == Kernel::Fp16Pv ? 1.0f / p.v_scale : 1.0f;
+        const float scale  = kernel == Kernel::Fp16Pv ? 1.0f / p.v_scale : 1.0f;
+        StagedScale staged = {nullptr, p.lq, p.hq, p.hk, D, kernel == Kernel::Fp8PlusPlus};
+        if (kernel != Kernel::Fp16Pv)
+            staged.v_scale = reinterpret_cast<const float*>(data + work.v_scale);
         if (convrot_out) {
             const int64_t k      = int64_t(p.head_dim) * p.hq;
             const int64_t rows   = int64_t(p.lq) * p.batch;
@@ -1328,11 +1352,11 @@ namespace sd_cuda::sage {
                 return false;
             sage_output_convrot_h256<<<unsigned(rows), 256, smem, stream>>>(
                 reinterpret_cast<const half*>(data + work.output), convrot_out,
-                reinterpret_cast<float*>(convrot_out + k * padded), k, rows, scale);
+                reinterpret_cast<float*>(convrot_out + k * padded), k, rows, scale, staged);
             return true;
         }
         const int count = p.head_dim * p.lq * p.hq * p.batch;
-        sage_output<<<(count + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const half*>(data + work.output), p.out, p.head_dim, D, count, scale);
+        sage_output<<<(count + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const half*>(data + work.output), p.out, p.head_dim, D, count, scale, staged);
         return true;
     }
 
