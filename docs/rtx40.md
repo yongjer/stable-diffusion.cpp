@@ -36,7 +36,7 @@ Convert the text encoder:
 
 1. Build both programs on the same machine, with the same CUDA image and
    `-DCMAKE_CUDA_ARCHITECTURES=89`.
-2. Start `sd-server` with the same weights and flags.
+2. Start `sd-server` with the same weights and flags, including `--attn-type sage`.
 3. Request five or six images with different prompts and seeds. Discard the first two.
 4. Report the median job time that the server returns.
 
@@ -44,12 +44,25 @@ Median of the warm images, in seconds. The last two columns are for this fork.
 
 | Model | Upstream | This fork | Sampling | VAE decode | CUDA |
 |---|---|---|---|---|---|
-| Qwen-Image 2.1 | 9.24 | 7.99 | 6.33 to 6.02 | 2.32 to 1.40 | 12.6 |
-| FLUX.2 klein base 4B, FP8 file | 11.74 | 7.26 | 10.43 to 6.19 | 0.96 to 0.75 | 12.9 |
-| Z-Image-Turbo | 6.03 | 4.29 | 4.91 to 3.91 | 0.94 to 0.21 | 12.9 |
+| FLUX.2 klein base 4B, FP8 file | 13.59 | 6.96 | 12.28 to 5.88 | 0.97 to 0.75 | 12.9 |
+| FIBO 2 dev | 51.02 | 29.32 | 49.78 to 28.30 | 0.98 to 0.76 | 12.9 |
+| Z-Image-Turbo | 6.05 | 4.30 | 4.93 to 3.93 | 0.95 to 0.21 | 12.9 |
+| Mage-Flow Turbo | 1.30 | 1.10 | 1.04 to 0.78 | 0.17 to 0.16 | 12.9 |
+| Qwen-Image 2.1 | 8.44 | 7.71 | 6.11 to 5.75 | 1.74 to 1.39 | 12.6 |
+| FLUX.3 Image Klein, Q8_0 file | 10.21 | 9.45 | 9.09 to 8.55 | 0.95 to 0.73 | 12.9 |
+| Ideogram 4.6 | 13.26 | 12.34 | 11.83 to 11.15 | 0.99 to 0.77 | 12.9 |
+| Krea 2 Turbo | 9.57 | 9.31 | 8.03 to 7.86 | 1.06 to 0.96 | 12.9 |
+| MOSS-Image SFT | 20.30 | 19.86 | 19.17 to 18.95 | 0.95 to 0.73 | 12.9 |
+
+Upstream is `400a530` (2026-12-28). Its Mage-Flow row is not a valid result: 4 of the 5
+images were black, because the SageAttention output overflowed FP16. This fork keeps
+those values in range. Steps and CFG for each model are in the
+[README](../README.md#benchmark).
 
 This fork loads the FLUX.2 klein FP8 weights as INT8. With `--linear-type dit=raw` it
-needs 11.37 s.
+needs 13.26 s. Upstream needed 11.74 s for this file at `0a45f1e`. Since then the
+FP8 weight scale runs as a separate multiplication, about 0.17 s per model call,
+and this fork inherited that in raw FP8 mode.
 
 INT8 changes the image. After one step, the result is closer to BF16 than the FP8
 path is, by 3 to 5 dB PSNR on three prompts. After eight steps small differences
@@ -66,8 +79,8 @@ The goal is that every model released in the past year beats upstream on RTX 40.
 
 | Status | Models |
 |---|---|
-| Faster | Qwen-Image 2.1, FLUX.2 klein, Z-Image-Turbo |
-| Not measured | MiniMax-H3, MiniMax-H3-Image, P-H3-Image, FLUX.3 Image Klein, Ideogram 4 and 4.6, MOSS-Image, Krea2, LTX-2.3, LTX-2.5, Fibo 2.0, Mage-Flow, LLaDA-Image, Ming-Image, SenseNova U1.5, ERNIE-Image, Boogu Image, Nucleus-Image, HunyuanVideo 1.5, LingBot-Video, Iris-3B, Anima, Lens, PiD, SeFi-Image, MiniT2I, LongCat Image, HiDream-O1-Image |
+| Faster | FLUX.2 klein, FIBO 2, Z-Image-Turbo, Mage-Flow, Qwen-Image 2.1, FLUX.3 Image Klein, Ideogram 4.6, Krea 2, MOSS-Image |
+| Not measured | MiniMax-H3, MiniMax-H3-Image, P-H3-Image, Ideogram 4, LTX-2.3, LTX-2.5, LLaDA-Image, Ming-Image, SenseNova U1.5, ERNIE-Image, Boogu Image, Nucleus-Image, HunyuanVideo 1.5, LingBot-Video, Iris-3B, Anima, Lens, PiD, SeFi-Image, MiniT2I, LongCat Image, HiDream-O1-Image |
 
 ## Where one Z-Image step goes
 
@@ -92,7 +105,7 @@ helps more than removing arithmetic.
 | Kernel | Replaces | Source |
 |---|---|---|
 | `sd.linear_i8.swiglu_split_convrot` | SwiGLU projections, then activation quantization | `src/core/cuda/int8.cu` |
-| `sd.linear_i8.rms_affine_convrot` | Output projection, then RMSNorm, residual, and quantization | `src/core/cuda/rms_affine.cu` |
+| `sd.linear_i8.rms_affine_convrot` | Output projection, then RMSNorm, residual, and quantization. Gates and scales can differ per token (FIBO 2) | `src/core/cuda/rms_affine.cu` |
 | `sd.linear_i8.sage_rope_attn_convrot` | QKV projection, QK RMSNorm, RoPE, SageAttention, and quantization | `src/core/cuda/sage_attention.cu` |
 | `sd.quantize_i8_convrot.concat_swiglu` | SwiGLU, concatenation with the attention output, and quantization in FLUX.2 single-stream blocks | `src/core/cuda/int8.cu` |
 | `sd.vae_group_norm.v1` | GroupNorm, affine, and SiLU | `src/core/cuda/vae_group_norm.cu` |
@@ -107,16 +120,20 @@ Set `GGML_CUDA_DISABLE_FUSION=1` to turn fusions off when looking for a bug.
   8191 tokens. Larger images use the FP32 path.
 - Two of the fusions scale activations by 1/64 before FP16. Values above about
   4.19 million would saturate. The largest seen in Z-Image is about 1.1 million.
+- The fused QKV projection keeps Q, K, and V in FP16 without a scale, so values above
+  65504 would overflow. The largest seen is 5568 in Z-Image and 24 in FIBO 2.
 - Tile sizes were chosen on 34 SMs. Cards with many more SMs, such as the RTX
   4090 with 128, may prefer others.
 
 ## Next targets
 
-1. Measure the rest of the scoreboard, starting with models that ship INT8 ConvRot
-   weights.
-2. Extend the fusions to the DiT blocks of other models. The norm and attention
-   fusions are only wired into Z-Image.
-3. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
+1. Convert Q8_0 weights to INT8 ConvRot while loading. FLUX.3 Image Klein converts
+   them again on every step, which takes about 60 of 652 ms.
+2. Fuse the FP8 weight scale again for `--linear-type dit=raw`.
+3. Measure the rest of the scoreboard.
+4. Extend the fusions to the DiT blocks of other models. The norm and attention
+   fusions are only wired into Z-Image and FIBO 2.
+5. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
    per call, mostly FP32 residuals. This changes the output, so it needs an image
    review.
-4. Choose GEMM tiles from the SM count and the number of waves.
+6. Choose GEMM tiles from the SM count and the number of waves.

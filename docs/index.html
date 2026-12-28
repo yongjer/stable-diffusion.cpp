@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>stable-diffusion.cpp for RTX 40</title>
-<meta name="description" content="A fork of stable-diffusion.cpp that is 1.16x to 1.62x faster than the original on an RTX 4060 Ti, with the same commands and model files.">
+<meta name="description" content="A fork of stable-diffusion.cpp that runs at 1.02x to 1.95x the speed of the original on an RTX 4060 Ti, with the same commands and model files.">
 <meta property="og:title" content="stable-diffusion.cpp for RTX 40">
-<meta property="og:description" content="1.16x to 1.62x faster than the original on an RTX 4060 Ti. Same commands, same model files.">
+<meta property="og:description" content="1.02x to 1.95x the speed of the original on an RTX 4060 Ti. Same commands, same model files.">
 <meta property="og:image" content="https://yongjer.github.io/stable-diffusion.cpp/site/social.jpg">
 <meta property="og:url" content="https://yongjer.github.io/stable-diffusion.cpp/">
 <meta name="twitter:card" content="summary_large_image">
@@ -65,15 +65,15 @@ footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
 <nav><b>stable-diffusion.cpp for RTX 40</b><a href="#why">Why it is faster</a><a href="#compare">Compare</a><a href="#install">Install</a><a href="https://github.com/yongjer/stable-diffusion.cpp">GitHub</a></nav>
 <div class="top">
 <div>
-<h1>Same prompt, same seed, up to 1.62x faster</h1>
-<p class="lead">This fork of stable-diffusion.cpp is built for speed on NVIDIA RTX 40 cards. It takes the same commands and the same model files as the original, and it beat the original on all three models measured so far.</p>
+<h1>Same prompt, same seed, up to 1.95x the speed</h1>
+<p class="lead">This fork of stable-diffusion.cpp is built for speed on NVIDIA RTX 40 cards. It takes the same commands and the same model files as the original, and it beat the original on all nine models measured so far.</p>
 <div class="cta"><a class="btn main" href="#install">Install it</a><a class="btn" href="https://github.com/yongjer/stable-diffusion.cpp">View on GitHub</a></div>
 </div>
 <div>
 <div class="pick" role="group" aria-label="Model" id="pick"></div>
 <div class="lanes">
-<figure><canvas id="c0" width="720" height="720" role="img" aria-label="Image from the original"></canvas><figcaption><span>Original</span><time id="t0">11.74 s</time></figcaption></figure>
-<figure><canvas id="c1" width="720" height="720" role="img" aria-label="Image from this fork"></canvas><figcaption><span>This fork</span><time id="t1">7.26 s</time></figcaption></figure>
+<figure><canvas id="c0" width="720" height="720" role="img" aria-label="Image from the original"></canvas><figcaption><span>Original</span><time id="t0">13.59 s</time></figcaption></figure>
+<figure><canvas id="c1" width="720" height="720" role="img" aria-label="Image from this fork"></canvas><figcaption><span>This fork</span><time id="t1">6.96 s</time></figcaption></figure>
 </div>
 <button class="main" id="go">Race them in real time</button>
 <p class="note">Both finished images are real outputs. The race uses median times measured on an RTX 4060 Ti. The sharpening during the race is a simulation, not real intermediate steps. <span id="about"></span></p>
@@ -84,17 +84,17 @@ footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
 <main>
 <section class="band"><div class="in">
 <h2>What 100 images cost you</h2>
-<p style="margin-top:14px">Minutes for 100 images at 1024x1024 and 8 steps, calculated from the median time per image with the model kept in memory. Shorter is better.</p>
+<p style="margin-top:14px">Minutes for 100 images at 1024x1024, calculated from the median time per image with the model kept in memory. Shorter is better.</p>
 <div class="bars" id="bars"></div>
 </div></section>
 
 <section class="band blue" id="why"><div class="in">
 <h2>Why it is faster</h2>
 <div class="why">
-<div><strong>10.43 s to 6.19 s</strong><h3>Scaled FP8 models run as INT8</h3><p>Sampling time for FLUX.2 klein. At startup, the loader converts FP8 weights that come with scales to INT8 in memory. It takes about a second and leaves your file untouched. The original runs them as FP8, which this fork can also do.</p></div>
-<div><strong>0.94 s to 0.21 s</strong><h3>A new image decoder path</h3><p>Decode time for Z-Image-Turbo. The VAE runs in half precision with a memory layout that suits the GPU, on convolutions built with CUTLASS. It applies to FLUX.1-type VAEs. Others gain less, such as 0.96 s to 0.75 s for FLUX.2 klein.</p></div>
-<div><strong>4.91 s to 3.91 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for Z-Image-Turbo. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The norm and attention fusions work only for Z-Image so far.</p></div>
-<div><strong>Upstream included</strong><h3>You do not give up features</h3><p>The fork merges the original regularly, most recently on 25 December 2026. New models and upstream speedups arrive here too, and the fork's own work goes on top.</p></div>
+<div><strong>12.28 s to 5.88 s</strong><h3>Scaled FP8 models run as INT8</h3><p>Sampling time for FLUX.2 klein. At startup, the loader converts FP8 weights that come with scales to INT8 in memory. It takes about a second and leaves your file untouched. The original runs them as FP8, which this fork can also do.</p></div>
+<div><strong>0.95 s to 0.21 s</strong><h3>A new image decoder path</h3><p>Decode time for Z-Image-Turbo. The VAE runs in half precision with a memory layout that suits the GPU, on convolutions built with CUTLASS. It applies to FLUX.1-type VAEs. Others gain less, such as 0.97 s to 0.75 s for FLUX.2 klein.</p></div>
+<div><strong>49.78 s to 28.30 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for FIBO 2. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The norm and attention fusions work for Z-Image and FIBO 2 so far.</p></div>
+<div><strong>Upstream included</strong><h3>You do not give up features</h3><p>The fork merges the original regularly, most recently on 28 December 2026. New models and upstream speedups arrive here too, and the fork's own work goes on top.</p></div>
 </div>
 </div></section>
 
@@ -115,7 +115,7 @@ footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
 <ul>
 <li>You use an AMD, Intel, or Apple GPU, or a CPU. The fork's own work targets NVIDIA cards, and nothing here is tested on other hardware.</li>
 <li>You need exactly the same pixels as the original. The composition matches, but small details move.</li>
-<li>You want proof on your own card first. Only an RTX 4060 Ti on Linux has been measured, with three models. The <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#scoreboard">scoreboard</a> lists the models not measured yet.</li>
+<li>You want proof on your own card first. Only an RTX 4060 Ti on Linux has been measured, with nine models. The <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#scoreboard">scoreboard</a> lists the models not measured yet.</li>
 </ul>
 </div></section>
 
@@ -134,16 +134,23 @@ cmake --build build -j</pre>
 </main>
 
 <footer class="band"><div class="in">
-<p>Measured on 25 December 2026 against upstream commit 0a45f1e, on one RTX 4060 Ti 16 GB. For each model, both programs were built with the same CUDA version (12.6 for Qwen-Image 2.1, 12.9 for the others) and got the same weights and flags. The Qwen-Image 2.1 weights are a locally converted finetune, so that result cannot be reproduced from public files alone. <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#benchmark-method">Full method</a>.</p>
+<p>Measured on 28 December 2026 against upstream commit 400a530, on one RTX 4060 Ti 16 GB. For each model, both programs were built with the same CUDA version (12.6 for Qwen-Image 2.1, 12.9 for the others) and got the same weights and flags. The Qwen-Image 2.1 weights are a locally converted finetune, so that result cannot be reproduced from public files alone. <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#benchmark-method">Full method</a>.</p>
 <p>An independent fork of <a href="https://github.com/leejet/stable-diffusion.cpp">leejet/stable-diffusion.cpp</a>, not affiliated with it. It exists because of that project and its contributors. MIT license.</p>
 </div></footer>
 
 <script>
 {
 const M=[
- {id:'klein',name:'FLUX.2 klein',info:'base 4B, FP8, CFG 4',t:[11.74,7.26],s:[10.43,6.19],about:'FLUX.2 klein gets its speed from running the FP8 file as INT8. Kept in FP8, this fork needs 11.37 s.'},
- {id:'zimage',name:'Z-Image-Turbo',info:'INT8',t:[6.03,4.29],s:[4.91,3.91]},
- {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[9.24,7.99],s:[6.33,6.02]}];
+ {id:'klein',name:'FLUX.2 klein',info:'base 4B, FP8, CFG 4',t:[13.59,6.96],s:[12.28,5.88],about:'FLUX.2 klein gets its speed from running the FP8 file as INT8. Kept in FP8, this fork needs 13.26 s.'},
+ {id:'zimage',name:'Z-Image-Turbo',info:'INT8',t:[6.05,4.30],s:[4.93,3.93]},
+ {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[8.44,7.71],s:[6.11,5.75]}];
+const MORE=[
+ {name:'FIBO 2',info:'INT8, 20 steps, CFG 5',t:[51.02,29.32]},
+ {name:'MOSS-Image',info:'INT8, 20 steps, CFG 3',t:[20.30,19.86]},
+ {name:'Ideogram 4.6',info:'INT8, 12 steps',t:[13.26,12.34]},
+ {name:'FLUX.3 Image Klein',info:'Q8_0 as INT8, 16 steps',t:[10.21,9.45]},
+ {name:'Krea 2 Turbo',info:'INT8, 8 steps',t:[9.57,9.31]},
+ {name:'Mage-Flow Turbo',info:'INT8, 4 steps. 4 of 5 original images were black',t:[1.30,1.10]}];
 const $=i=>document.getElementById(i),cv=[$('c0'),$('c1')],tm=[$('t0'),$('t1')],small=document.createElement('canvas');
 let cur=M[0],raf=0;
 for(const m of M)m.img=['upstream','fork'].map((k,i)=>{const im=new Image();im.onload=()=>{if(cur===m&&!raf)paint(i,8)};im.src=`site/${m.id}-${k}.webp`;return im});
@@ -166,8 +173,8 @@ $('go').onclick=()=>{
 $('pick').innerHTML=M.map((m,i)=>`<button aria-pressed="${!i}">${m.name}</button>`).join('');
 [...$('pick').children].forEach((b,i)=>b.onclick=()=>{[...$('pick').children].forEach(x=>x.setAttribute('aria-pressed',x===b));cur=M[i];done()});
 done();
-const max=M[0].t[0];
-$('bars').innerHTML=M.map(m=>`<div class="row"><h3>${m.name}<small>${m.info}</small></h3><div>${m.t.map((t,i)=>`<div class="bar${i?' f':''}"><i style="width:${t/max*62}%"></i>${(t*100/60).toFixed(1)} min ${i?'fork':'original'}</div>`).join('')}</div></div>`).join('');
+const all=[...M,...MORE],max=Math.max(...all.map(m=>m.t[0]));
+$('bars').innerHTML=all.map(m=>`<div class="row"><h3>${m.name}<small>${m.info}</small></h3><div>${m.t.map((t,i)=>`<div class="bar${i?' f':''}"><i style="width:${t/max*62}%"></i>${(t*100/60).toFixed(1)} min ${i?'fork':'original'}</div>`).join('')}</div></div>`).join('');
 }
 </script>
 </body>
