@@ -51,6 +51,8 @@ struct DeviceMemoryRequest {
     const std::vector<ggml_tensor*>* reloadable_params = nullptr;
     // Growth of the backend's operator pool while the graph runs.
     size_t op_pool_bytes = 0;
+    // A dry-run layer split supplies only the weights planned for this backend.
+    bool planned_placement = false;
 
     // Runtime buffers only; the manager accounts for weights separately.
     size_t runtime_peak_bytes() const {
