@@ -175,6 +175,8 @@ struct SDRMSAffineConvrotParams {
     int32_t tanh_gate;
 };
 
+// Inputs: projection, residual, post-norm weight, gate, next pre-norm weight, next modulation scale, and optionally
+// one I32 row index per token. With indices, gate and scale are tables of valid rows instead of single rows.
 ggml_ext_op_t sd_ggml_rms_affine_convrot_op();
 bool sd_ggml_rms_affine_convrot_describe(const ggml_tensor* node, SDRMSAffineConvrotParams* params);
 

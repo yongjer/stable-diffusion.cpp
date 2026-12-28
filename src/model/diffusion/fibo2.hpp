@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_FIBO2_HPP__
 #define __SD_MODEL_DIFFUSION_FIBO2_HPP__
 
+#include "core/indexed_modulation.h"
 #include "core/pe_cache.h"
 #include "model/diffusion/z_image.hpp"
 
@@ -101,6 +102,16 @@ namespace Fibo2 {
             blocks["norm_k"]   = std::make_shared<RMSNorm>(head_dim, 1e-5f);
         }
 
+        bool has_convrot_i8(const GGMLRunnerContext* ctx) const {
+            for (const char* name : {"qkv", "to_q", "to_k", "to_v"}) {
+                auto it = blocks.find(name);
+                if (it != blocks.end() && !std::dynamic_pointer_cast<Linear>(it->second)->has_convrot_i8(ctx)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* kv, ggml_tensor* pe = nullptr) {
             auto c       = ctx->ggml_ctx;
             auto project = [&](const char* name, ggml_tensor* h) {
@@ -131,8 +142,19 @@ namespace Fibo2 {
                     v = reshape(project("to_v", kv));
                 }
             }
-            q            = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, q);
-            k            = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
+            auto norm_q = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]);
+            auto norm_k = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]);
+#ifndef SD_USE_UPSTREAM_GGML
+            if (pe && !ctx->weight_adapter) {
+                auto fused = ggml_ext_sage_rope_attn(ctx, q, k, v, norm_q->get_weight(), norm_k->get_weight(), pe,
+                                                     norm_q->get_eps(), norm_k->get_eps(), true, ctx->attn_type, 1.f / 128.f);
+                if (fused) {
+                    return project("to_out.0", fused);
+                }
+            }
+#endif
+            q            = norm_q->forward(ctx, q);
+            k            = norm_k->forward(ctx, k);
             auto prepare = [&](ggml_tensor* h) {
                 if (pe) {
                     return Rope::apply_rope(ctx, h, pe);
@@ -155,6 +177,10 @@ namespace Fibo2 {
                 blocks.erase("w3");
                 blocks["w13"] = std::make_shared<Linear>(config.dim, 2 * config.ffn_dim, false);
             }
+        }
+
+        bool has_convrot_i8(const GGMLRunnerContext* ctx) const {
+            return fused ? std::dynamic_pointer_cast<Linear>(blocks.at("w13"))->has_convrot_i8(ctx) : ZImage::FeedForward::has_convrot_i8(ctx);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -240,41 +266,99 @@ namespace Fibo2 {
             }
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* noisy, ggml_tensor* clean, int image_start, int image_count, ggml_tensor* text = nullptr) {
-            auto c    = ctx->ggml_ctx;
-            auto norm = [&](const char* name, ggml_tensor* h) {
-                return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h);
-            };
+        // Attention scale and gate, then feed-forward scale and gate. Row 0 belongs to the noisy image tokens and
+        // row 1 to the clean tokens; row_ids selects the row of each token.
+        using Modulation = std::vector<ggml_tensor*>;
+
+        Modulation compute_modulation(GGMLRunnerContext* ctx, ggml_tensor* noisy, ggml_tensor* clean) {
             auto modulation = std::dynamic_pointer_cast<Linear>(blocks["adaLN_modulation.0"]);
-            auto mn         = ggml_ext_chunk(ctx, modulation->forward(ctx, noisy), 4, 0);
-            auto mc         = ggml_ext_chunk(ctx, modulation->forward(ctx, clean), 4, 0);
-            auto select     = [&](int index, bool gate) {
-                auto n      = gate ? ggml_tanh(c, mn[index]) : mn[index];
-                auto k      = gate ? ggml_tanh(c, mc[index]) : mc[index];
-                auto repeat = [&](ggml_tensor* h, int64_t count) {
-                    return ggml_repeat(c, h, ggml_new_tensor_2d(c, GGML_TYPE_F32, h->ne[0], count));
-                };
-                auto m = repeat(n, image_count);
-                if (image_start) {
-                    m = ggml_concat(c, repeat(k, image_start), m, 1);
-                }
-                int64_t tail = x->ne[1] - image_start - image_count;
-                if (tail) {
-                    m = ggml_concat(c, m, repeat(k, tail), 1);
-                }
-                return m;
+            auto rows       = ggml_concat(ctx->ggml_ctx, modulation->forward(ctx, noisy), modulation->forward(ctx, clean), 1);
+            return ggml_ext_chunk(ctx, rows, 4, 0);
+        }
+
+        std::shared_ptr<RMSNorm> get_norm(const char* name) {
+            return std::dynamic_pointer_cast<RMSNorm>(blocks[name]);
+        }
+
+        bool can_prequant_attention(const GGMLRunnerContext* ctx) const {
+            return !ctx->weight_adapter && std::dynamic_pointer_cast<Attention>(blocks.at("attention"))->has_convrot_i8(ctx);
+        }
+
+        // quantized_x is the modulated attention input when the previous block already produced it. With next_norm and
+        // next_scale, the feed-forward residual tries to do the same for the following block through next_x.
+        ggml_tensor* forward(GGMLRunnerContext* ctx,
+                             ggml_tensor* x,
+                             ggml_tensor* pe,
+                             const Modulation& mods,
+                             ggml_tensor* row_ids,
+                             ggml_tensor* text                  = nullptr,
+                             ggml_tensor* quantized_x           = nullptr,
+                             std::shared_ptr<RMSNorm> next_norm = nullptr,
+                             ggml_tensor* next_scale            = nullptr,
+                             ggml_tensor** next_x               = nullptr) {
+            auto c    = ctx->ggml_ctx;
+            auto ff   = std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"]);
+            auto norm = [&](const char* name, ggml_tensor* h) {
+                return get_norm(name)->forward(ctx, h);
             };
-            auto h = ZImage::modulate(ctx, norm("attention_norm1", x), select(0, false));
-            h      = std::dynamic_pointer_cast<Attention>(blocks["attention"])->forward(ctx, h, h, pe);
-            x      = ggml_add(c, x, ggml_mul(c, norm("attention_norm2", h), select(1, true)));
-            if (injection) {
-                h = std::dynamic_pointer_cast<Attention>(blocks["cross_attention"])->forward(ctx, norm("cross_attn_norm1", x), text);
-                h = ggml_mul(c, norm("cross_attn_norm2", h), ggml_tanh(c, params["cross_attn_gate"]));
-                x = ggml_add(c, x, h);
+            auto select = [&](ggml_tensor* table) {
+                return ggml_get_rows(c, table, row_ids);
+            };
+            auto indexed = [&](ggml_tensor* h, ggml_tensor* table, ggml_tensor* residual) -> ggml_tensor* {
+#ifndef SD_USE_UPSTREAM_GGML
+                auto other             = residual ? residual : ggml_ext_zeros(ctx, table->ne[0], table->ne[1], 1, 1);
+                ggml_tensor* sources[] = {h, table, other, row_ids};
+                auto out               = ggml_ext_op_create(c, sd_ggml_indexed_modulation_op(residual != nullptr), sources, 4, nullptr);
+                if (out && ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+#endif
+                return nullptr;
+            };
+            auto modulate = [&](ggml_tensor* h, ggml_tensor* scale) {
+                auto out = indexed(h, scale, nullptr);
+                return out ? out : ZImage::modulate(ctx, h, select(scale));
+            };
+            auto add_gated = [&](ggml_tensor* h, ggml_tensor* gate) {
+                gate     = ggml_tanh(c, gate);
+                auto out = indexed(h, gate, x);
+                return out ? out : ggml_add(c, x, ggml_mul(c, h, select(gate)));
+            };
+            // Adds the gated residual to x and returns the quantized input of the following projection.
+            auto fuse = [&](ggml_tensor* h, const char* post, ggml_tensor* gate, std::shared_ptr<RMSNorm> pre, ggml_tensor* scale) -> ggml_tensor* {
+#ifndef SD_USE_UPSTREAM_GGML
+                if (!ctx->weight_adapter) {
+                    auto fused = ggml_ext_rms_affine_convrot(ctx, h, x, get_norm(post)->get_weight(), gate, pre->get_weight(), scale,
+                                                             get_norm(post)->get_eps(), pre->get_eps(), 256, true, row_ids);
+                    if (fused.x_new && fused.x_q) {
+                        x = fused.x_new;
+                        return fused.x_q;
+                    }
+                }
+#endif
+                return nullptr;
+            };
+
+            auto h  = quantized_x ? quantized_x : modulate(norm("attention_norm1", x), mods[0]);
+            h       = std::dynamic_pointer_cast<Attention>(blocks["attention"])->forward(ctx, h, h, pe);
+            auto in = !injection && ff->has_convrot_i8(ctx) ? fuse(h, "attention_norm2", mods[1], get_norm("ffn_norm1"), mods[2]) : nullptr;
+            if (!in) {
+                x = add_gated(norm("attention_norm2", h), mods[1]);
+                if (injection) {
+                    h = std::dynamic_pointer_cast<Attention>(blocks["cross_attention"])->forward(ctx, norm("cross_attn_norm1", x), text);
+                    h = ggml_mul(c, norm("cross_attn_norm2", h), ggml_tanh(c, params["cross_attn_gate"]));
+                    x = ggml_add(c, x, h);
+                }
+                in = modulate(norm("ffn_norm1", x), mods[2]);
             }
-            h = ZImage::modulate(ctx, norm("ffn_norm1", x), select(2, false));
-            h = std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"])->forward(ctx, h);
-            return ggml_add(c, x, ggml_mul(c, norm("ffn_norm2", h), select(3, true)));
+            h = ff->forward(ctx, in);
+            if (next_x) {
+                *next_x = next_norm ? fuse(h, "ffn_norm2", mods[3], next_norm, next_scale) : nullptr;
+                if (*next_x) {
+                    return x;
+                }
+            }
+            return add_gated(norm("ffn_norm2", h), mods[3]);
         }
     };
 
@@ -296,7 +380,7 @@ namespace Fibo2 {
             blocks["final_layer"] = std::make_shared<ZImage::FinalLayer>(config.dim, 1, config.channels);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* t, ggml_tensor* text, ggml_tensor* pe, int gist_count, const std::vector<ggml_tensor*>& refs) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* t, ggml_tensor* text, ggml_tensor* pe, ggml_tensor* row_ids, int gist_count, const std::vector<ggml_tensor*>& refs) {
             auto c        = ctx->ggml_ctx;
             int64_t width = x->ne[0], height = x->ne[1];
             int image_count = static_cast<int>(width * height);
@@ -309,25 +393,43 @@ namespace Fibo2 {
             for (auto ref : refs) {
                 x = ggml_concat(c, x, tokens(ref), 1);
             }
-            x             = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"])->forward(ctx, x);
-            auto embedder = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
-            auto noisy    = embedder->forward(ctx, t);
-            auto clean    = embedder->forward(ctx, ggml_scale(c, t, 0.f));
-            auto image_pe = ggml_ext_slice(ctx, pe, 3, gist_count, pe->ne[3]);
-            for (int i = 0; i < config.refiner_depth; ++i) {
-                x = std::dynamic_pointer_cast<TransformerBlock>(blocks["noise_refiner." + std::to_string(i)])->forward(ctx, x, image_pe, noisy, clean, 0, image_count);
-                sd::ggml_graph_cut::mark_graph_cut(x, "fibo2.noise_refiner." + std::to_string(i), "x");
-            }
+            x                = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"])->forward(ctx, x);
+            auto embedder    = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
+            auto noisy       = embedder->forward(ctx, t);
+            auto clean       = embedder->forward(ctx, ggml_scale(c, t, 0.f));
+            auto image_pe    = ggml_ext_slice(ctx, pe, 3, gist_count, pe->ne[3]);
             auto bundle      = [&](int i) { return ggml_ext_slice(ctx, text, 0, i * config.text_dim, (i + 1) * config.text_dim); };
-            auto gist        = std::dynamic_pointer_cast<Perceiver>(blocks["perceiver"])->forward(ctx, bundle(0), gist_count);
-            x                = ggml_concat(c, gist, x, 1);
             int bundle_index = 1;
-            for (int i = 0; i < config.depth; ++i) {
-                auto block   = std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)]);
-                auto context = block->injection ? bundle(bundle_index++) : nullptr;
-                x            = block->forward(ctx, x, pe, noisy, clean, gist_count, image_count, context);
-                sd::ggml_graph_cut::mark_graph_cut(x, "fibo2.layers." + std::to_string(i), "x");
-            }
+            auto run_blocks  = [&](const std::string& name, int64_t depth, ggml_tensor* block_pe, ggml_tensor* ids) {
+                auto get_block           = [&](int64_t i) { return std::dynamic_pointer_cast<TransformerBlock>(blocks[name + "." + std::to_string(i)]); };
+                ggml_tensor* quantized_x = nullptr;
+                TransformerBlock::Modulation mods;
+                for (int64_t i = 0; i < depth; ++i) {
+                    auto block = get_block(i);
+                    if (mods.empty()) {
+                        mods = block->compute_modulation(ctx, noisy, clean);
+                    }
+                    TransformerBlock::Modulation next_mods;
+                    std::shared_ptr<RMSNorm> next_norm;
+                    if (i + 1 < depth && get_block(i + 1)->can_prequant_attention(ctx)) {
+                        next_mods = get_block(i + 1)->compute_modulation(ctx, noisy, clean);
+                        next_norm = get_block(i + 1)->get_norm("attention_norm1");
+                    }
+                    ggml_tensor* next_x = nullptr;
+                    x                   = block->forward(ctx, x, block_pe, mods, ids, block->injection ? bundle(bundle_index++) : nullptr,
+                                                          quantized_x, next_norm, next_norm ? next_mods[0] : nullptr, &next_x);
+                    quantized_x         = next_x;
+                    mods                = std::move(next_mods);
+                    // The fused residual and the next input are views of one tensor. Cutting there keeps the next
+                    // segment from recomputing this block.
+                    sd::ggml_graph_cut::mark_graph_cut(quantized_x ? quantized_x->view_src : x, "fibo2." + name + "." + std::to_string(i), "x");
+                }
+            };
+            run_blocks("noise_refiner", config.refiner_depth, image_pe,
+                       ggml_view_1d(c, row_ids, row_ids->ne[0] - gist_count, gist_count * row_ids->nb[0]));
+            auto gist = std::dynamic_pointer_cast<Perceiver>(blocks["perceiver"])->forward(ctx, bundle(0), gist_count);
+            x         = ggml_concat(c, gist, x, 1);
+            run_blocks("layers", config.depth, pe, row_ids);
             x = ggml_ext_slice(ctx, x, 1, gist_count, gist_count + image_count);
             x = std::dynamic_pointer_cast<ZImage::FinalLayer>(blocks["final_layer"])->forward(ctx, x, noisy);
             x = ggml_cont(c, ggml_permute(c, x, 1, 0, 2, 3));
@@ -337,6 +439,7 @@ namespace Fibo2 {
 
     struct Fibo2Runner : public DiffusionModelRunner {
         sd::PECache pe_cache_;
+        sd::Tensor<int32_t> modulation_rows_;
         Fibo2Config config;
         Fibo2Model model;
 
@@ -372,7 +475,7 @@ namespace Fibo2 {
                 sd::PECacheKey pe_key("fibo2.pe");
                 pe_key.add_shape(x).add(count).add(config.max_gist).add_shapes(refs).add(circular_x_enabled);
                 pe_key.add(circular_y_enabled);
-                auto pe  = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+                auto pe                    = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                     Rope::Embedding embedding;
                     for (int i = 0; i < count; ++i) {
                         embedding.ids.push_back({static_cast<float>(i + 1), 0.f, 0.f});
@@ -380,7 +483,7 @@ namespace Fibo2 {
                     embedding.positions.append_tokens(count);
                     auto append_image = [&](ggml_tensor* image, int plane) {
                         auto ids = Rope::gen_flux_img_ids(static_cast<int>(image->ne[1]), static_cast<int>(image->ne[0]),
-                                                          1, 1, 3, plane, 0, 0, false, &embedding.positions);
+                                                                             1, 1, 3, plane, 0, 0, false, &embedding.positions);
                         embedding.ids.insert(embedding.ids.end(), ids.begin(), ids.end());
                     };
                     append_image(x, static_cast<int>(config.max_gist + 1));
@@ -392,8 +495,13 @@ namespace Fibo2 {
                     const int64_t tokens = static_cast<int64_t>(values.size() / 256);
                     return sd::Tensor<float>({2, 2, 64, tokens}, std::move(values));
                 }));
-                auto ctx = get_context();
-                auto out = model.forward(&ctx, x, make_input(*p.timesteps), make_input(*p.context), pe, count, refs);
+                const int64_t image_tokens = x->ne[0] * x->ne[1];
+                std::vector<int32_t> rows(static_cast<size_t>(pe->ne[3]), 1);
+                std::fill_n(rows.begin() + count, image_tokens, 0);
+                const int64_t tokens = pe->ne[3];
+                modulation_rows_     = sd::Tensor<int32_t>({tokens}, std::move(rows));
+                auto ctx             = get_context();
+                auto out             = model.forward(&ctx, x, make_input(*p.timesteps), make_input(*p.context), pe, make_input(modulation_rows_), count, refs);
                 ggml_build_forward_expand(graph, out);
                 return graph;
             };

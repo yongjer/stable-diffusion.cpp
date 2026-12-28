@@ -117,7 +117,8 @@ SDRMSAffineConvrotResult ggml_ext_rms_affine_convrot(GGMLRunnerContext* runner_c
                                                      float eps_post,
                                                      float eps_pre,
                                                      int group,
-                                                     bool tanh_gate);
+                                                     bool tanh_gate,
+                                                     ggml_tensor* row_ids = nullptr);
 
 ggml_tensor* ggml_ext_pad_ext(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,

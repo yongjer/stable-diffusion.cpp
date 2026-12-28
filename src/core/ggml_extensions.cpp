@@ -888,12 +888,14 @@ bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group) {
 }
 
 static bool rms_affine_convrot_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
-    if (count != 6 || !attributes)
+    constexpr int values = 6;
+    if ((count != values && count != values + 1) || !attributes)
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < values; ++i) {
         if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[i]))
             return false;
     }
+    const auto* ids = count > values ? inputs[values] : nullptr;
     SDRMSAffineConvrotParams params;
     std::memcpy(&params, attributes, sizeof(params));
     const auto* out = inputs[0];
@@ -902,8 +904,12 @@ static bool rms_affine_convrot_infer(ggml_tensor* const* inputs, int count, cons
     if (!ggml_are_same_shape(out, res) || params.group != 256 || k <= 0 || k % params.group != 0 ||
         (params.tanh_gate != 0 && params.tanh_gate != 1) || !(params.eps_post > 0.f) || !(params.eps_pre > 0.f))
         return false;
-    for (int i = 2; i < 6; ++i) {
-        if (inputs[i]->ne[0] != k || ggml_nelements(inputs[i]) != k)
+    if (ids && (ids->type != GGML_TYPE_I32 || !ggml_is_vector(ids) || !ggml_is_contiguous(ids) || ids->ne[0] != rows ||
+                !ggml_is_matrix(inputs[3]) || !ggml_are_same_shape(inputs[3], inputs[5])))
+        return false;
+    for (int i = 2; i < values; ++i) {
+        const bool table = ids && (i == 3 || i == 5);
+        if (inputs[i]->ne[0] != k || (!table && ggml_nelements(inputs[i]) != k))
             return false;
     }
     int64_t height;
@@ -928,11 +934,11 @@ ggml_ext_op_t sd_ggml_rms_affine_convrot_op() {
 }
 
 bool sd_ggml_rms_affine_convrot_describe(const ggml_tensor* node, SDRMSAffineConvrotParams* params) {
-    if (ggml_ext_op_get(node) != sd_ggml_rms_affine_convrot_op() || !ggml_is_contiguous(node) || node->src[6])
+    if (ggml_ext_op_get(node) != sd_ggml_rms_affine_convrot_op() || !ggml_is_contiguous(node) || node->src[7])
         return false;
     const auto* attributes = ggml_ext_op_attributes(node);
     ggml_ext_tensor_desc output;
-    if (!rms_affine_convrot_infer(node->src, 6, attributes, &output) || node->type != output.type ||
+    if (!rms_affine_convrot_infer(node->src, node->src[6] ? 7 : 6, attributes, &output) || node->type != output.type ||
         std::memcmp(output.ne, node->ne, sizeof(output.ne)) != 0)
         return false;
     std::memcpy(params, attributes, sizeof(*params));

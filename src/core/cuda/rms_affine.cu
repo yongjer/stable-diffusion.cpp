@@ -313,12 +313,19 @@ namespace SD_CUDA_NAMESPACE {
                                                        int rows,
                                                        float eps_post,
                                                        float eps_pre,
-                                                       float out_scale) {
+                                                       float out_scale,
+                                                       const int32_t* __restrict__ row_ids) {
             constexpr int group_size = 256;
             const int row            = int(blockIdx.x);
             const int tid            = threadIdx.x;
             if (row >= rows)
                 return;
+
+            if (row_ids) {
+                const int64_t offset = int64_t(row_ids[row]) * k;
+                gate += offset;
+                mod_scale += offset;
+            }
 
             extern __shared__ float smem[];
             __shared__ float shared_red[32];
@@ -470,7 +477,8 @@ namespace SD_CUDA_NAMESPACE {
                 return GGML_STATUS_FAILED;
             auto source = [dst](int i) { return static_cast<const float*>(dst->src[i]->data); };
             kernel<<<unsigned(rows), 256, smem, stream>>>(out, source(1), source(2), source(3), source(4), source(5),
-                                                          x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre, out_scale);
+                                                          x_new, dst_q, scales, int(k), int(rows), params.eps_post, params.eps_pre, out_scale,
+                                                          dst->src[6] ? static_cast<const int32_t*>(dst->src[6]->data) : nullptr);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
 

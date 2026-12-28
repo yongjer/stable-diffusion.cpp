@@ -278,6 +278,12 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                            float scale) {
     auto ctx = runner_ctx->ggml_ctx;
 #ifndef SD_USE_UPSTREAM_GGML
+    // The scale keeps FP16 and K-quant products in range. Rows are quantized with their own scale and accumulate in
+    // INT32 here, so a power of two cancels exactly, and dropping it lets the bias and activation fuse.
+    int exponent;
+    if (std::frexp(scale, &exponent) == 0.5f) {
+        scale = 1.f;
+    }
     x = ggml_ext_prepare_i8_input(runner_ctx, x);
     if (x->type == GGML_TYPE_F32 && convrot_group_size > 0 && scale == 1.f) {
         x = ggml_ext_quantize_i8_convrot(runner_ctx, x, convrot_group_size);
@@ -1404,7 +1410,8 @@ SDRMSAffineConvrotResult ggml_ext_rms_affine_convrot(GGMLRunnerContext* runner_c
                                                      float eps_post,
                                                      float eps_pre,
                                                      int group,
-                                                     bool tanh_gate) {
+                                                     bool tanh_gate,
+                                                     ggml_tensor* row_ids) {
     SDRMSAffineConvrotResult res;
     if (!runner_ctx || !runner_ctx->backend || !out || !residual || !w_post || !gate || !w_pre || !mod_scale)
         return res;
@@ -1416,8 +1423,8 @@ SDRMSAffineConvrotResult ggml_ext_rms_affine_convrot(GGMLRunnerContext* runner_c
     w_pre                     = ggml_ext_cont(runner_ctx, w_pre);
     mod_scale                 = ggml_ext_cont(runner_ctx, mod_scale);
     SDRMSAffineConvrotParams params = {eps_post, eps_pre, group, tanh_gate ? 1 : 0};
-    ggml_tensor* inputs[6]          = {out, residual, w_post, gate, w_pre, mod_scale};
-    auto* packed                    = ggml_ext_op_create(ctx, sd_ggml_rms_affine_convrot_op(), inputs, 6, &params);
+    ggml_tensor* inputs[]           = {out, residual, w_post, gate, w_pre, mod_scale, row_ids};
+    auto* packed                    = ggml_ext_op_create(ctx, sd_ggml_rms_affine_convrot_op(), inputs, row_ids ? 7 : 6, &params);
     if (!packed || !ggml_backend_supports_op(runner_ctx->backend, packed))
         return res;
     const int64_t k      = out->ne[0];
