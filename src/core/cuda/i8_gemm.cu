@@ -443,10 +443,12 @@ namespace sd_i8_cutlass {
     static bool configure(Plan& p) {
         // FP16 outputs cover the Ada shapes whose consumers are bound by memory bandwidth.
         if (p.half_scale != 0.f) {
-            if (p.device.major != 8 || p.device.minor != 9 || p.packed_w4 || p.rows < 2048 || p.rows >= 8192 || p.n < 2048)
+            if (p.device.major != 8 || p.device.minor != 9 || p.packed_w4 || p.rows < 2048 || p.rows >= 8192 || p.n < 1024)
                 return false;
             if (p.split)
                 return p.n >= 16384 && configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 8>, false, true, false, true>>(p);
+            if (p.activation == SDI8GemmActivation::Situ)
+                return prefer_square(p.device, p.rows, p.n) && configure_kernel<GatedTypes<Square, false, false, false, true>>(p);
             if (p.activation != SDI8GemmActivation::None || p.output_stride != p.n)
                 return false;
             return p.k >= 8192 ? configure_kernel<DenseTypes<TileConfig<128, 256, 64, 4, 8>, false, false, true>>(p)

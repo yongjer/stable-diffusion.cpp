@@ -1158,7 +1158,7 @@ static bool sage_rope_attn_infer(ggml_tensor* const* inputs, int count, const vo
         kw->ne[0] != 128 || ggml_nelements(kw) != 128 || !ggml_is_contiguous(kw) ||
         !ggml_is_contiguous(pe) || pe->ne[0] != 2 || pe->ne[1] != 2 ||
         pe->ne[2] <= 0 || pe->ne[2] > 64 || pe->ne[3] != q->ne[2] ||
-        params.interleaved != 1 || !(params.eps_q > 0.f) || !(params.eps_k > 0.f) || !(params.scale > 0.f) ||
+        (params.interleaved != 1 && (params.interleaved != 0 || pe->ne[2] != 64)) || !(params.eps_q > 0.f) || !(params.eps_k > 0.f) || !(params.scale > 0.f) ||
         !std::isfinite(params.v_scale) || params.v_scale <= 0.f)
         return false;
     for (const auto* t : {q, k, v}) {

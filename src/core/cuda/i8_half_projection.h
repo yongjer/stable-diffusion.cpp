@@ -1,6 +1,8 @@
 #ifndef __SD_CORE_CUDA_I8_HALF_PROJECTION_H__
 #define __SD_CORE_CUDA_I8_HALF_PROJECTION_H__
 
+#include <climits>
+#include <cstdint>
 #include "core/cuda/i8_gemm.h"
 #include "core/ggml_extensions.h"
 #include "int8_common.h"
@@ -11,6 +13,9 @@ namespace SD_CUDA_NAMESPACE::i8 {
     static bool half_projection_describe(const ggml_tensor* mat, SDI8Operation* op) {
         if (!mat || !sd_ggml_i8_describe(mat, op) || mat->view_src || mat->type != GGML_TYPE_F32 || !ggml_is_contiguous(mat) ||
             op->input->type != GGML_TYPE_I8 || !op->packed || op->codebook || op->w4a4 || op->bias || !op->weight_scale)
+            return false;
+        // Longer rows could overflow the INT32 accumulator.
+        if (op->k() > INT_MAX / (INT8_MIN * INT8_MIN))
             return false;
         return aligned(op->input, 16) && aligned(op->weight, 16) && aligned(op->weight_scale, 16);
     }

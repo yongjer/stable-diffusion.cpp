@@ -138,12 +138,20 @@ namespace MOSSImage {
             auto qkv    = linear("proj.qkv", y);
             auto split  = [&](int i) {
                 return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2],
-                                    config.head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * config.dim * qkv->nb[0]);
+                                     config.head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * config.dim * qkv->nb[0]);
             };
-            auto q       = norm("q_norm", split(0));
-            auto k       = norm("k_norm", split(1));
-            auto v       = split(2);
-            y            = attend(ctx, q, k, v, pe, ref_start);
+            y = nullptr;
+#ifndef SD_USE_UPSTREAM_GGML
+            if (ref_start == x->ne[1] && !ctx->weight_adapter) {
+                auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
+                auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
+                y           = ggml_ext_sage_rope_attn(ctx, split(0), split(1), split(2), q_norm->get_weight(), k_norm->get_weight(), pe,
+                                                      q_norm->get_eps(), k_norm->get_eps(), false, ctx->attn_type, 1.f / 128.f);
+            }
+#endif
+            if (!y) {
+                y = attend(ctx, norm("q_norm", split(0)), norm("k_norm", split(1)), split(2), pe, ref_start);
+            }
             y            = linear("proj.o", y);
             y            = ggml_mul(c, y, mod[2]);
             x            = ggml_add(c, x, y);

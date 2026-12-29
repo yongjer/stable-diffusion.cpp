@@ -49,7 +49,7 @@ namespace sd_cuda::sage {
     // sage_mask_classify result for the INT8 kernel's query block size. v_scale multiplies V
     // before the FP16 conversion of the FP16 PV kernel and divides its output; the quantized
     // kernels are invariant to it.
-    // Optional fused QK RMSNorm + interleaved RoPE inputs (eliminates Q_rope/K_rope DRAM round-trips).
+    // Optional fused QK RMSNorm + RoPE inputs (eliminates Q_rope/K_rope DRAM round-trips).
     struct RopeArgs {
         bool enabled       = false;
         const void* q_src      = nullptr;
@@ -65,6 +65,7 @@ namespace sd_cuda::sage {
         int64_t k_token_stride = 0;
         int64_t k_batch_stride = 0;
         int rot_half       = 0;
+        bool interleaved   = true;
         float eps_q        = 1e-6f;
         float eps_k        = 1e-6f;
     };
@@ -223,13 +224,16 @@ namespace sd_cuda::sage {
         return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
     }
 
-    // Fused sage FP16 output -> H256 Hadamard rotation + per-row INT8 quantization.
+    // Fused sage FP16 output -> H256 Hadamard rotation + per-row INT8 quantization. GATED first
+    // multiplies the output by sigmoid(gate).
+    template <bool GATED>
     static __global__ void sage_output_convrot_h256(const half* __restrict__ input,
                                                     int8_t* __restrict__ dst,
                                                     float* __restrict__ scales,
                                                     int64_t k,
                                                     int64_t rows,
-                                                    float out_scale) {
+                                                    float out_scale,
+                                                    const half* __restrict__ gate) {
         constexpr int group_size = 256;
         const int64_t row        = blockIdx.x;
         const int tid            = threadIdx.x;
@@ -250,6 +254,8 @@ namespace sd_cuda::sage {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 v[j] = __half2float(src_row[group * group_size + j * 32 + lane]) * factor;
+                if constexpr (GATED)
+                    v[j] *= 1.0f / (1.0f + expf(-__half2float(gate[row * k + group * group_size + j * 32 + lane])));
             }
 #pragma unroll
             for (int stride = 1; stride <= 4; stride *= 4) {
@@ -658,8 +664,9 @@ namespace sd_cuda::sage {
         }
     }
 
-    // In-register RMSNorm + affine + interleaved RoPE for D=128 (4 floats per lane).
-    template <typename T>
+    // In-register RMSNorm + affine + RoPE for D=128 (4 floats per lane). Interleaved RoPE pairs
+    // neighbouring channels; otherwise channel c pairs with c + 64, which the same lane holds.
+    template <bool INTERLEAVED, typename T>
     static __device__ __forceinline__ void apply_rms_rope_128(const T* __restrict__ x_row,
                                                               const float* __restrict__ weight,
                                                               const float* __restrict__ pe,
@@ -676,6 +683,18 @@ namespace sd_cuda::sage {
         }
         const float sum   = __fadd_rn(__fadd_rn(sums[0], sums[2]), __fadd_rn(sums[1], sums[3]));
         const float scale = rsqrtf(sum / 128.0f + eps);
+        if constexpr (!INTERLEAVED) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int col  = j * 32 + lane;
+                const float a  = __fmul_rn(__fmul_rn(scale, v[j]), weight[col]);
+                const float b  = __fmul_rn(__fmul_rn(scale, v[j + 2]), weight[col + 64]);
+                const float* m = pe + 4 * (size_t(token) * rot_half + col);
+                out[j]         = __fsub_rn(__fmul_rn(a, m[0]), __fmul_rn(b, m[2]));
+                out[j + 2]     = __fadd_rn(__fmul_rn(a, m[2]), __fmul_rn(b, m[0]));
+            }
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int col     = j * 32 + lane;
@@ -709,8 +728,8 @@ namespace sd_cuda::sage {
         float* q_scale;
     };
 
-    // Single-pass fused Q RMSNorm + interleaved RoPE + per-thread INT8 quantization (D=128).
-    template <typename T>
+    // Single-pass fused Q RMSNorm + RoPE + per-thread INT8 quantization (D=128).
+    template <typename T, bool INTERLEAVED>
     static __global__ void __launch_bounds__(256) sage_rope_quantize_q_128(const RopeQuantQArgs a) {
         const int block   = blockIdx.x;
         const int plane   = blockIdx.y;
@@ -727,7 +746,7 @@ namespace sd_cuda::sage {
             const int token = block * 32 + r * 8 + group;
             float rot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
             if (token < a.lq) {
-                apply_rms_rope_128(base + size_t(token) * a.token_stride, a.q_w, a.pe, token, a.rot_half, a.eps, lane, rot);
+                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * a.token_stride, a.q_w, a.pe, token, a.rot_half, a.eps, lane, rot);
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -771,10 +790,10 @@ namespace sd_cuda::sage {
         float fp8_max;
     };
 
-    // blockIdx.z == 0: per-channel k_mean of K after RMSNorm + interleaved RoPE. The rotated K is not
+    // blockIdx.z == 0: per-channel k_mean of K after RMSNorm + RoPE. The rotated K is not
     // stored: sage_rope_quantize_kv_128 recomputes it, which costs less than an FP32 round trip.
     // blockIdx.z == 1: per-channel V FP8 absmax scale.
-    template <typename T>
+    template <typename T, bool INTERLEAVED>
     static __global__ void __launch_bounds__(256) sage_rope_k_stats_v_128(const RopeKStatsVArgs a) {
         const int plane  = blockIdx.y;
         const int chunks = gridDim.x;
@@ -792,7 +811,7 @@ namespace sd_cuda::sage {
             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (int token = begin + warp; token < end; token += 8) {
                 float rot[4];
-                apply_rms_rope_128(base + size_t(token) * a.k_token_stride, a.k_w, a.pe, token, a.rot_half, a.eps_k, lane, rot);
+                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * a.k_token_stride, a.k_w, a.pe, token, a.rot_half, a.eps_k, lane, rot);
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                     sum[j] += rot[j];
@@ -899,7 +918,7 @@ namespace sd_cuda::sage {
 
     // Quantizes K and V after sage_rope_k_stats_v_128. Each warp owns whole K tokens, so it
     // repeats the RMSNorm + RoPE of the statistics pass with bit-identical results.
-    template <typename T>
+    template <typename T, bool INTERLEAVED>
     static __global__ void __launch_bounds__(256) sage_rope_quantize_kv_128(const QuantArgs a, const RopeKStatsVArgs rope) {
         int block = blockIdx.x;
         if (block >= a.k_blocks * a.kv_planes) {
@@ -919,7 +938,7 @@ namespace sd_cuda::sage {
             const int token = sage_key_token(block, warp, row);
             float rot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
             if (token < a.lk) {
-                apply_rms_rope_128(base + size_t(token) * rope.k_token_stride, rope.k_w, rope.pe, token, rope.rot_half, rope.eps_k, lane, rot);
+                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * rope.k_token_stride, rope.k_w, rope.pe, token, rope.rot_half, rope.eps_k, lane, rot);
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                     rot[j] -= mean[j * 32 + lane];
@@ -1137,7 +1156,8 @@ namespace sd_cuda::sage {
                 RopeQuantQArgs q_args = {p.rope.q_src, p.rope.q_w, p.rope.pe,
                                          p.rope.q_head_stride, p.rope.q_token_stride, p.rope.q_batch_stride,
                                          p.rope.rot_half, p.rope.eps_q, lq, hq, q_blocks, b.q, b.q_scale};
-                auto quantize_q       = p.rope.f16 ? sage_rope_quantize_q_128<half> : sage_rope_quantize_q_128<float>;
+                auto quantize_q       = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_q_128<half, true> : sage_rope_quantize_q_128<half, false>)
+                                             : (p.rope.interleaved ? sage_rope_quantize_q_128<float, true> : sage_rope_quantize_q_128<float, false>);
                 quantize_q<<<dim3(q_blocks, q_planes), 256, 0, stream>>>(q_args);
 
                 RopeKStatsVArgs kv_args = {p.rope.k_src, p.rope.k_w, p.rope.pe,
@@ -1145,7 +1165,8 @@ namespace sd_cuda::sage {
                                            p.rope.rot_half, p.rope.eps_k, p.v, hk, lk,
                                            reinterpret_cast<float*>(data + work.stats), counters,
                                            b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f};
-                auto k_stats_v          = p.rope.f16 ? sage_rope_k_stats_v_128<half> : sage_rope_k_stats_v_128<float>;
+                auto k_stats_v          = p.rope.f16 ? (p.rope.interleaved ? sage_rope_k_stats_v_128<half, true> : sage_rope_k_stats_v_128<half, false>)
+                                             : (p.rope.interleaved ? sage_rope_k_stats_v_128<float, true> : sage_rope_k_stats_v_128<float, false>);
                 k_stats_v<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
 
                 QuantArgs qkv_args = {};
@@ -1167,7 +1188,8 @@ namespace sd_cuda::sage {
                 qkv_args.v_scale     = b.v_scale;
                 qkv_args.v_mean      = b.v_mean;
                 const int kv_blocks  = qkv_args.k_blocks * kv_planes + qkv_args.v_blocks * kv_planes;
-                auto quantize_kv     = p.rope.f16 ? sage_rope_quantize_kv_128<half> : sage_rope_quantize_kv_128<float>;
+                auto quantize_kv     = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_kv_128<half, true> : sage_rope_quantize_kv_128<half, false>)
+                                             : (p.rope.interleaved ? sage_rope_quantize_kv_128<float, true> : sage_rope_quantize_kv_128<float, false>);
                 quantize_kv<<<kv_blocks, 256, 0, stream>>>(qkv_args, kv_args);
                 prepared = true;
             }
@@ -1304,7 +1326,7 @@ namespace sd_cuda::sage {
 namespace sd_cuda::sage {
 
     template <int D>
-    static bool run(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* data, int8_t* convrot_out = nullptr) {
+    static bool run(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* data, int8_t* convrot_out = nullptr, const half* gate = nullptr) {
         const Workspace work(p, kernel, convrot_out != nullptr);
         bool launched = true;
         switch (kernel) {
@@ -1354,12 +1376,13 @@ namespace sd_cuda::sage {
             if (padded > rows && cudaMemsetAsync(convrot_out + k * rows, 0, size_t(k) * (padded - rows), stream) != cudaSuccess)
                 return false;
             const size_t smem = size_t(k) * sizeof(float);
+            auto quantize     = gate ? sage_output_convrot_h256<true> : sage_output_convrot_h256<false>;
             if (smem >= (48 << 10) &&
-                cudaFuncSetAttribute(sage_output_convrot_h256, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) != cudaSuccess)
+                cudaFuncSetAttribute(quantize, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) != cudaSuccess)
                 return false;
-            sage_output_convrot_h256<<<unsigned(rows), 256, smem, stream>>>(
+            quantize<<<unsigned(rows), 256, smem, stream>>>(
                 reinterpret_cast<const half*>(data + work.output), convrot_out,
-                reinterpret_cast<float*>(convrot_out + k * padded), k, rows, scale);
+                reinterpret_cast<float*>(convrot_out + k * padded), k, rows, scale, gate);
             return true;
         }
         const int count = p.head_dim * p.lq * p.hq * p.batch;
@@ -1369,19 +1392,20 @@ namespace sd_cuda::sage {
 
     // Runs one attention problem. rotate applies the Hadamard rotation to Q/K before the
     // per-thread INT8 quantization of the INT8 kernel (and of the FP8 kernels in operator
-    // tests built with SD_SAGE_FP8_ROTATION); the FP16 PV kernel ignores it.
-    inline bool launch(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* workspace, int8_t* convrot_out = nullptr) {
+    // tests built with SD_SAGE_FP8_ROTATION); the FP16 PV kernel ignores it. convrot_out receives
+    // the ConvRot-quantized output instead of p.out, multiplied by sigmoid(gate) when gate is set.
+    inline bool launch(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* workspace, int8_t* convrot_out = nullptr, const half* gate = nullptr) {
         if (p.mask && kernel != Kernel::Int8)
             return false;
         if (p.head_dim <= 0 || p.head_dim > 256)
             return false;
         switch (padded_head_dim(p.head_dim)) {
             case 64:
-                return run<64>(stream, p, kernel, rotate, workspace, convrot_out);
+                return run<64>(stream, p, kernel, rotate, workspace, convrot_out, gate);
             case 128:
-                return run<128>(stream, p, kernel, rotate, workspace, convrot_out);
+                return run<128>(stream, p, kernel, rotate, workspace, convrot_out, gate);
             default:
-                return run<256>(stream, p, kernel, rotate, workspace, convrot_out);
+                return run<256>(stream, p, kernel, rotate, workspace, convrot_out, gate);
         }
     }
 

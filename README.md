@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 **The same commands, the same model files, and faster than the original on all nine
-models measured on an RTX 4060 Ti: 1.02x to 1.95x.** This is an independent fork of
+models measured on an RTX 4060 Ti: 1.06x to 1.95x.** This is an independent fork of
 [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), built
 for NVIDIA RTX 40 (Ada) GPUs.
 
@@ -19,7 +19,7 @@ from running the FP8 file as INT8. Kept in FP8, this fork needs 10.97 s.
 ## Why use this instead of the original?
 
 - **It is faster on all nine models measured so far.** 100 FLUX.2 klein images take about
-  12 minutes instead of 23, and 100 FIBO 2 images 49 minutes instead of 85. Five of the
+  12 minutes instead of 23, and 100 FIBO 2 images 49 minutes instead of 85. Three of the
   nine gain less than 10%.
 - **Scaled FP8 models get INT8 speed with no extra work.** At startup, the loader
   converts FP8 diffusion weights that come with scales to INT8 in memory. It takes about
@@ -28,7 +28,8 @@ from running the FP8 file as INT8. Kept in FP8, this fork needs 10.97 s.
   with a half-precision decoder for FLUX.1-type VAEs. Other VAEs gain less.
 - **Less waiting on memory.** Fused CUDA kernels for projections, RMSNorm, RoPE,
   SageAttention, SwiGLU, and quantization pass results on directly instead of writing
-  and rereading them. The norm and attention fusions work for Z-Image and FIBO 2 so far.
+  and rereading them. The attention fusion works for Z-Image, FIBO 2, Krea 2, and
+  MOSS-Image so far.
 - **You keep the original's features.** Upstream is merged regularly, most recently on
   2026-12-28, so its new models and speedups are here too.
 - **AI agents are welcome contributors.** The original allows AI help if a human
@@ -53,10 +54,10 @@ INT8 in advance.
 | Z-Image-Turbo, INT8 ConvRot | 8, 1 | 12.9 | 6.05 | **4.30** | **1.41x** |
 | Mage-Flow Turbo, INT8 ConvRot | 4, 1 | 12.9 | 1.30 (black images) | **1.10** | **1.18x** |
 | FLUX.3 Image Klein, Q8_0 run as INT8 | 16, 1 | 12.9 | 10.26 | **8.69** | **1.18x** |
+| MOSS-Image SFT, INT8 ConvRot | 20, 3 | 12.9 | 20.32 | **18.03** | **1.13x** |
 | Qwen-Image 2.1, INT8 ConvRot, 8-step LoRA | 8, 1 | 12.6 | 8.44 | **7.71** | **1.09x** |
 | Ideogram 4.6, INT8 ConvRot | 12, 1 | 12.9 | 13.26 | **12.34** | **1.07x** |
-| Krea 2 Turbo, INT8 ConvRot | 8, 1 | 12.9 | 9.57 | **9.31** | **1.03x** |
-| MOSS-Image SFT, INT8 ConvRot | 20, 3 | 12.9 | 20.30 | **19.86** | **1.02x** |
+| Krea 2 Turbo, INT8 ConvRot | 8, 1 | 12.9 | 9.51 | **8.94** | **1.06x** |
 
 For FLUX.2 klein, this fork converts the FP8 weights to INT8 while loading, which
 changes image details. Upstream itself needed 11.74 s for this file at `0a45f1e`

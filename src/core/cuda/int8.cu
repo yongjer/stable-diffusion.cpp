@@ -1282,6 +1282,19 @@ namespace SD_CUDA_NAMESPACE {
             return error == GGML_STATUS_SUCCESS ? rms_affine_convrot_half(stream, nodes[1], scratch + p.output, 1.f / sd_cuda_i8_half_scale) : error;
         }
 
+        // ConvRot quantization of FP16 values * scale. The projection that wrote them has consumed
+        // its inputs, so the destination may reuse their memory.
+        static ggml_status quantize_half(const half* values, float scale, ggml_tensor* dst, int64_t k, int64_t rows, CUDAStream stream) {
+            auto* output         = static_cast<int8_t*>(dst->data);
+            const int64_t padded = sd_convrot::padded_rows(rows);
+            const size_t shared  = size_t(k) * sizeof(float);
+            if ((padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success) ||
+                (shared >= (48 << 10) && cuda_set_shared_memory(quantize_convrot<RowInput<half>>, int(shared)) != cuda_success))
+                return GGML_STATUS_FAILED;
+            quantize_convrot<<<unsigned(rows), 256, shared, stream>>>(RowInput<half>{values, k, scale / 16.f}, output, reinterpret_cast<float*>(output + k * padded), k, rows, k);
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+
         // SwiGLU followed by H256 ConvRot: both kernels are bound by memory bandwidth on the
         // activation between them, so it stays in the workspace as FP16 instead of FP32.
         static int split_quant_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
@@ -1339,15 +1352,63 @@ namespace SD_CUDA_NAMESPACE {
                                               scales, static_cast<const float*>(gate.weight_scale->data), static_cast<const float*>(up.weight_scale->data),
                                               reinterpret_cast<float*>(scratch + p.output), scratch, stream) != GGML_STATUS_SUCCESS)
                 return GGML_STATUS_FAILED;
-            // The GEMM has consumed its inputs, so the destination may reuse their memory.
-            auto* output        = static_cast<int8_t*>(dst->data);
-            const size_t shared = size_t(k) * sizeof(float);
-            if ((padded > rows && cuda_memset_async(output + k * rows, 0, size_t(k) * (padded - rows), stream) != cuda_success) ||
-                (shared >= (48 << 10) && cuda_set_shared_memory(quantize_convrot<RowInput<half>>, int(shared)) != cuda_success))
+            return quantize_half(reinterpret_cast<const half*>(scratch + p.output), 1.f / sd_cuda_i8_half_scale, dst, k, rows, stream);
+        }
+
+        // The same exchange for one projection that packs both SiTU branches.
+        static bool situ_quant_describe(ggml_backend_dev_t device, ggml_tensor* const* nodes) {
+            const auto* mat   = nodes[0];
+            const auto* glu   = nodes[1];
+            const auto* quant = nodes[2];
+            SDI8Operation op;
+            int group = 0;
+            return i8::half_projection_describe(mat, &op) && glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SITU &&
+                   glu->op_params[1] != 0 && glu->src[0] == mat && !glu->src[1] && !glu->view_src && glu->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(glu) && sd_ggml_convrot_describe(quant, &group) && group == 256 && quant->src[0] == glu &&
+                   glu->ne[0] % 256 == 0 && ggml_nrows(glu) <= INT_MAX &&
+                   size_t(glu->ne[0]) * sizeof(float) + sd_convrot::reduction_bytes <= cuda_device_info(device).shared_memory;
+        }
+        static SDI8CudaGemmPlan* situ_quant_gemm(ggml_backend_dev_t device, const ggml_tensor* mat, size_t* workspace) {
+            SDI8Operation op;
+            // SiTU is bounded by 100, so its FP16 values need no scale.
+            return sd_ggml_i8_describe(mat, &op) ? sd_cuda_i8_gemm_prepare(device, ggml_nrows(mat), mat->ne[0], op.k(), SDI8GemmActivation::Situ, workspace, false, 1.f)
+                                                 : nullptr;
+        }
+        static int situ_quant_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (fusion_disabled() || first + 2 >= ggml_graph_n_nodes(g) || !situ_quant_describe(device, ggml_graph_nodes(g) + first))
+                return 0;
+            size_t workspace     = 0;
+            auto* gemm           = situ_quant_gemm(device, ggml_graph_node(g, first), &workspace);
+            const bool supported = gemm != nullptr;
+            sd_cuda_i8_gemm_free(gemm);
+            return supported ? 3 : 0;
+        }
+        static ggml_status situ_quant_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int, void** state, size_t* workspace, void*) {
+            auto* p      = new SplitPlan;
+            *state       = p;
+            auto device  = ggml_backend_get_device(backend);
+            p->device    = cuda_device_info(device).device;
+            size_t bytes = 0;
+            p->gemm      = situ_quant_gemm(device, nodes[0], &bytes);
+            if (!p->gemm)
                 return GGML_STATUS_FAILED;
-            const RowInput<half> source{reinterpret_cast<const half*>(scratch + p.output), k, 1.f / sd_cuda_i8_half_scale / 16.f};
-            quantize_convrot<<<unsigned(rows), 256, shared, stream>>>(source, output, reinterpret_cast<float*>(output + k * padded), k, rows, k);
-            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+            size_t total = (bytes + 255) / 256 * 256;
+            p->output    = reserve(total, size_t(ggml_nelements(nodes[1])) * sizeof(half));
+            *workspace   = total;
+            return GGML_STATUS_SUCCESS;
+        }
+        static ggml_status situ_quant_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void* state, void*) {
+            auto& p = *static_cast<SplitPlan*>(state);
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context) || context.device != p.device)
+                return GGML_STATUS_FAILED;
+            auto stream      = static_cast<CUDAStream>(context.stream);
+            auto* scratch    = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+            const auto error = i8::half_projection_execute(p.gemm, nodes[0], scratch + p.output, scratch, stream);
+            if (error != GGML_STATUS_SUCCESS)
+                return error;
+            return quantize_half(reinterpret_cast<const half*>(scratch + p.output), 1.f, nodes[2], nodes[1]->ne[0], ggml_nrows(nodes[1]), stream);
         }
 #endif
         static CUDAError convrot_launch(const Plan& p, CUDAStream stream, const ggml_tensor* input, int8_t* dst, float* scales, float* partial) {
@@ -1884,6 +1945,11 @@ namespace SD_CUDA_NAMESPACE {
         desc.optimize = nullptr;
         desc.prepare  = sd_i8_cuda::split_quant_prepare;
         desc.execute  = sd_i8_cuda::split_quant_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        desc.name    = "sd.linear_i8.situ_convrot.cuda.v1";
+        desc.match   = sd_i8_cuda::situ_quant_match;
+        desc.prepare = sd_i8_cuda::situ_quant_prepare;
+        desc.execute = sd_i8_cuda::situ_quant_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         desc.name     = "sd.linear_i8.rms_affine_convrot.cuda.v1";
         desc.match    = sd_i8_cuda::residual_match;

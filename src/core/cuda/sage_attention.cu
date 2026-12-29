@@ -293,13 +293,17 @@ namespace sd_cuda {
 
     static void sage_destroy(void*, void*) {}
 
-    static int sage_convrot_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+    static bool sage_fusion_disabled() {
         static const bool disabled = [] {
             const char* v = std::getenv("GGML_CUDA_DISABLE_FUSION");
             return v && std::atoi(v) != 0;
         }();
+        return disabled;
+    }
+
+    static int sage_convrot_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
         auto* g = const_cast<ggml_cgraph*>(graph);
-        if (disabled || first + 2 >= ggml_graph_n_nodes(g))
+        if (sage_fusion_disabled() || first + 2 >= ggml_graph_n_nodes(g))
             return 0;
         const auto* attn    = ggml_graph_node(g, first);
         const auto* reshape = ggml_graph_node(g, first + 1);
@@ -415,6 +419,7 @@ namespace sd_cuda {
         problem.rope.k_token_stride = int64_t(k->nb[2] / sizeof(float));
         problem.rope.k_batch_stride = int64_t(k->nb[3] / sizeof(float));
         problem.rope.rot_half       = int(pe->ne[2]);
+        problem.rope.interleaved    = params.interleaved != 0;
         problem.rope.eps_q          = params.eps_q;
         problem.rope.eps_k          = params.eps_k;
         return problem;
@@ -446,13 +451,22 @@ namespace sd_cuda {
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
+    static bool sage_flat_output(const ggml_tensor* attn, const ggml_tensor* reshape) {
+        return reshape->op == GGML_OP_RESHAPE && reshape->src[0] == attn && reshape->view_offs == 0 && ggml_is_contiguous(reshape) &&
+               reshape->ne[0] == attn->ne[0] * attn->ne[1] && ggml_nelements(reshape) == ggml_nelements(attn);
+    }
+
+    static bool sage_quantizes(const ggml_tensor* quant, const ggml_tensor* value, const SageDevice& dev) {
+        int group          = 0;
+        const int64_t k    = value->ne[0];
+        const int64_t rows = ggml_nrows(value);
+        return sd_ggml_convrot_describe(quant, &group) && group == 256 && quant->src[0] == value && k > 0 && k % 256 == 0 &&
+               rows > 0 && rows <= INT_MAX && size_t(k) * sizeof(float) + 256 <= dev.shared_memory;
+    }
+
     static int sage_rope_convrot_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
-        static const bool disabled = [] {
-            const char* v = std::getenv("GGML_CUDA_DISABLE_FUSION");
-            return v && std::atoi(v) != 0;
-        }();
         auto* g = const_cast<ggml_cgraph*>(graph);
-        if (disabled || first + 2 >= ggml_graph_n_nodes(g))
+        if (sage_fusion_disabled() || first + 2 >= ggml_graph_n_nodes(g))
             return 0;
         const auto* attn    = ggml_graph_node(g, first);
         const auto* reshape = ggml_graph_node(g, first + 1);
@@ -460,93 +474,185 @@ namespace sd_cuda {
         if (!sage_rope_supports(device, attn, user_data))
             return 0;
         const auto& dev = *static_cast<const SageDevice*>(user_data);
-        const auto* q   = attn->src[0];
-        if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != attn || reshape->view_offs != 0 ||
-            !ggml_is_contiguous(reshape) || reshape->ne[0] != int64_t(128) * q->ne[1] ||
-            ggml_nelements(reshape) != ggml_nelements(attn))
-            return 0;
-        int group = 0;
-        if (!sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != reshape)
-            return 0;
-        const int64_t k    = reshape->ne[0];
-        const int64_t rows = ggml_nrows(reshape);
-        if (k <= 0 || k % 256 != 0 || rows <= 0 || rows > INT_MAX ||
-            size_t(k) * sizeof(float) + 256 > dev.shared_memory)
-            return 0;
-        return 3;
+        return sage_flat_output(attn, reshape) && sage_quantizes(quant, reshape, dev) ? 3 : 0;
     }
 
 #ifdef SD_CUDA_I8_CUTLASS
-    // QKV projection + fused RoPE attention + ConvRot. Every QKV reader is bound by memory
-    // bandwidth, so the projection stays in the workspace as FP16.
-    static int sage_projection_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
-        auto* g         = const_cast<ggml_cgraph*>(graph);
-        const int count = ggml_graph_n_nodes(g);
-        const auto* mat = ggml_graph_node(g, first);
+    // INT8 projections + fused RoPE attention + ConvRot. Q, K and V come from one projection or
+    // three, and the attention output may be multiplied by the sigmoid of a gate projection.
+    // Every reader is bound by memory bandwidth, so the projections stay in the workspace as FP16.
+    struct SageProjections {
+        int count                   = 0;
+        const ggml_tensor* mats[3]  = {};
+        int source[3]               = {};
+        const ggml_tensor* gate     = nullptr;
+        int attention               = 0;
+    };
+
+    static bool sage_projections_describe(ggml_tensor* const* nodes, int available, SageProjections& p) {
+        constexpr int max_nodes = 8;
         SDI8Operation op;
-        if (!i8::half_projection_describe(mat, &op))
-            return 0;
-        int index = first + 1;
-        while (index < count && index < first + 8 && (ggml_graph_node(g, index)->op == GGML_OP_RESHAPE || ggml_graph_node(g, index)->op == GGML_OP_VIEW))
-            ++index;
-        if (index >= count || sage_rope_convrot_match(device, graph, index, user_data) != 3)
-            return 0;
-        const auto* attn = ggml_graph_node(g, index);
+        int index = 0;
+        for (; index < available && index < max_nodes; ++index) {
+            if (i8::half_projection_describe(nodes[index], &op)) {
+                if (p.count == 3)
+                    return false;
+                p.mats[p.count++] = nodes[index];
+            } else if ((nodes[index]->op != GGML_OP_RESHAPE && nodes[index]->op != GGML_OP_VIEW) ||
+                       std::find(p.mats, p.mats + p.count, nodes[index]->view_src) == p.mats + p.count) {
+                break;
+            }
+        }
+        SDSageRopeAttentionParams params;
+        if (!p.count || index + 2 >= available || !sd_ggml_sage_rope_attn_describe(nodes[index], &params))
+            return false;
+        for (int i = 3; i < 6; ++i) {
+            if (std::find(nodes, nodes + index, nodes[index]->src[i]) != nodes + index)
+                return false;
+        }
+        p.attention   = index;
+        unsigned used = 0;
         for (int i = 0; i < 3; ++i) {
-            const auto* view = attn->src[i];
-            if (view->view_src != mat || view->type != GGML_TYPE_F32 || view->view_offs % 16 != 0)
+            const auto* view = nodes[index]->src[i];
+            const auto* mat  = std::find(p.mats, p.mats + p.count, view->view_src);
+            if (mat == p.mats + p.count || view->type != GGML_TYPE_F32 || view->view_offs % 16 != 0)
+                return false;
+            p.source[i] = int(mat - p.mats);
+            used |= 1u << p.source[i];
+        }
+        if (i8::half_projection_describe(nodes[index + 2], &op))
+            p.gate = nodes[index + 2];
+        return used == (1u << p.count) - 1;
+    }
+
+    static int sage_projection_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+        auto* g             = const_cast<ggml_cgraph*>(graph);
+        const int available = ggml_graph_n_nodes(g) - first;
+        auto* const* nodes  = ggml_graph_nodes(g) + first;
+        SageProjections p;
+        if (sage_fusion_disabled() || !sage_projections_describe(nodes, available, p))
+            return 0;
+        for (int i = 0; i < p.count; ++i) {
+            if (!i8::half_projection_supported(device, p.mats[i]))
                 return 0;
         }
-        return i8::half_projection_supported(device, mat) ? index - first + 3 : 0;
+        if (!p.gate)
+            return sage_rope_convrot_match(device, graph, first + p.attention, user_data) == 3 ? p.attention + 3 : 0;
+        const int count = p.attention + 6;
+        if (count > available || !sage_rope_supports(device, nodes[p.attention], user_data) || !i8::half_projection_supported(device, p.gate))
+            return 0;
+        const auto* value   = nodes[p.attention + 1];
+        const auto* sigmoid = nodes[p.attention + 3];
+        const auto* mul     = nodes[p.attention + 4];
+        if (!sage_flat_output(nodes[p.attention], value) || sigmoid->op != GGML_OP_UNARY ||
+            ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || sigmoid->src[0] != p.gate || mul->op != GGML_OP_MUL ||
+            !((mul->src[0] == value && mul->src[1] == sigmoid) || (mul->src[0] == sigmoid && mul->src[1] == value)) ||
+            !ggml_are_same_shape(value, p.gate) || !ggml_are_same_shape(value, mul) || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul))
+            return 0;
+        return sage_quantizes(nodes[p.attention + 5], mul, *static_cast<const SageDevice*>(user_data)) ? count : 0;
+    }
+
+    static void sage_projection_optimize(ggml_backend_dev_t, ggml_cgraph* graph, void*) {
+        if (sage_fusion_disabled())
+            return;
+        constexpr int window = 48;
+        for (int i = 6; i < ggml_graph_n_nodes(graph); ++i) {
+            const auto* attn = ggml_graph_node(graph, i);
+            SDSageRopeAttentionParams params;
+            if (!sd_ggml_sage_rope_attn_describe(attn, &params))
+                continue;
+            // Weight preparation can separate the projections of Q, K and V from the attention.
+            int before = i;
+            for (int input = 2; input >= 0; --input) {
+                const auto* view = attn->src[input];
+                SDI8Operation op;
+                if (!i8::half_projection_describe(view->view_src, &op))
+                    break;
+                int j = before - 1;
+                while (j > 0 && j > i - window && ggml_graph_node(graph, j) != view)
+                    --j;
+                if (j < 1 || ggml_graph_node(graph, j) != view || ggml_graph_node(graph, j - 1) != view->view_src ||
+                    (j + 1 != before && !ggml_ext_graph_delay(graph, j - 1, 2, before)))
+                    break;
+                before -= 2;
+            }
+        }
     }
 
     struct SageProjectionPlan {
-        SDI8CudaGemmPlan* gemm = nullptr;
-        size_t attention       = 0;
-        size_t output          = 0;
+        SDI8CudaGemmPlan* gemm[4] = {};
+        size_t output[4]          = {};
+        size_t attention          = 0;
     };
 
     static ggml_status sage_projection_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
-        auto* p        = new SageProjectionPlan;
-        *state         = p;
-        size_t scratch = 0, attention = 0;
-        p->gemm = i8::half_projection_prepare(ggml_backend_get_device(backend), nodes[0], 1.f, &scratch);
-        if (!p->gemm || sage_rope_prepare(backend, nodes + count - 3, 3, nullptr, &attention, user_data) != GGML_STATUS_SUCCESS)
+        auto* plan = new SageProjectionPlan;
+        *state     = plan;
+        SageProjections p;
+        if (!sage_projections_describe(nodes, count, p))
             return GGML_STATUS_FAILED;
-        p->output    = GGML_PAD(scratch, 256);
-        p->attention = p->output + GGML_PAD(size_t(ggml_nelements(nodes[0])) * sizeof(half), 256);
-        *workspace   = p->attention + attention;
+        const ggml_tensor* mats[4] = {p.mats[0], p.mats[1], p.mats[2], p.gate};
+        size_t scratch = 0, attention = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (!mats[i])
+                continue;
+            size_t bytes  = 0;
+            plan->gemm[i] = i8::half_projection_prepare(ggml_backend_get_device(backend), mats[i], 1.f, &bytes);
+            if (!plan->gemm[i])
+                return GGML_STATUS_FAILED;
+            scratch = std::max(scratch, bytes);
+        }
+        size_t offset = GGML_PAD(scratch, 256);
+        for (int i = 0; i < 4; ++i) {
+            plan->output[i] = offset;
+            offset += mats[i] ? GGML_PAD(size_t(ggml_nelements(mats[i])) * sizeof(half), 256) : 0;
+        }
+        if (sage_rope_prepare(backend, nodes + p.attention, 3, nullptr, &attention, user_data) != GGML_STATUS_SUCCESS)
+            return GGML_STATUS_FAILED;
+        plan->attention = offset;
+        *workspace      = offset + attention;
         return GGML_STATUS_SUCCESS;
     }
 
     static void sage_projection_destroy(void* state, void*) {
-        auto* p = static_cast<SageProjectionPlan*>(state);
-        if (p)
-            sd_cuda_i8_gemm_free(p->gemm);
-        delete p;
+        auto* plan = static_cast<SageProjectionPlan*>(state);
+        if (plan) {
+            for (auto* gemm : plan->gemm)
+                sd_cuda_i8_gemm_free(gemm);
+        }
+        delete plan;
     }
 
     static ggml_status sage_projection_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
-        const auto& p    = *static_cast<const SageProjectionPlan*>(state);
-        const auto* attn = nodes[count - 3];
+        const auto& plan = *static_cast<const SageProjectionPlan*>(state);
+        SageProjections p;
+        if (!sage_projections_describe(nodes, count, p))
+            return GGML_STATUS_FAILED;
+        const auto* attn = nodes[p.attention];
         ggml_ext_gpu_context context;
         SDSageRopeAttentionParams params;
         if (!cuda_context(execution->backend, &context) || !sd_ggml_sage_rope_attn_describe(attn, &params))
             return GGML_STATUS_FAILED;
-        auto stream       = static_cast<cudaStream_t>(context.stream);
-        auto* scratch     = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
-        const auto status = i8::half_projection_execute(p.gemm, nodes[0], scratch + p.output, scratch, stream);
-        if (status != GGML_STATUS_SUCCESS)
-            return status;
+        auto stream                = static_cast<cudaStream_t>(context.stream);
+        auto* scratch              = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+        const ggml_tensor* mats[4] = {p.mats[0], p.mats[1], p.mats[2], p.gate};
+        for (int i = 0; i < 4; ++i) {
+            if (!mats[i])
+                continue;
+            const auto status = i8::half_projection_execute(plan.gemm[i], mats[i], scratch + plan.output[i], scratch, stream);
+            if (status != GGML_STATUS_SUCCESS)
+                return status;
+        }
         auto problem       = sage_rope_problem(attn, params);
-        auto source        = [&](int i) { return scratch + p.output + attn->src[i]->view_offs / sizeof(float) * sizeof(half); };
+        auto source        = [&](int i) { return scratch + plan.output[p.source[i]] + attn->src[i]->view_offs / sizeof(float) * sizeof(half); };
         problem.rope.f16   = true;
         problem.rope.q_src = source(0);
         problem.rope.k_src = source(1);
         problem.v.data     = source(2);
         problem.v.f16      = true;
         const auto kernel  = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
-        if (!sage::launch(stream, problem, kernel, false, scratch + p.attention, static_cast<int8_t*>(nodes[count - 1]->data)))
+        const auto* gate   = p.gate ? reinterpret_cast<const half*>(scratch + plan.output[3]) : nullptr;
+        if (!sage::launch(stream, problem, kernel, false, scratch + plan.attention, static_cast<int8_t*>(nodes[count - 1]->data), gate))
             return GGML_STATUS_FAILED;
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
@@ -700,6 +806,7 @@ namespace sd_cuda {
         projection.custom_op            = sd_ggml_i8_op();
         projection.priority             = 360;
         projection.match                = sage_projection_match;
+        projection.optimize             = sage_projection_optimize;
         projection.prepare              = sage_projection_prepare;
         projection.destroy              = sage_projection_destroy;
         projection.execute              = sage_projection_execute;

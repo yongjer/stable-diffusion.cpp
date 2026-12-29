@@ -182,14 +182,22 @@ namespace Krea2 {
             : hidden_size(hidden_size),
               eps(eps) {}
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+        float get_eps() const {
+            return eps;
+        }
+
+        ggml_tensor* get_weight(GGMLRunnerContext* ctx) {
             ggml_tensor* scale = params["scale"];
             if (ctx->weight_adapter) {
                 scale = ctx->weight_adapter->patch_weight(ctx, scale, prefix + "scale");
             }
-            scale = ggml_add(ctx->ggml_ctx, scale, ggml_ext_ones(ctx, scale->ne[0], 1, 1, 1));
-            x     = ggml_rms_norm(ctx->ggml_ctx, x, eps);
-            x     = ggml_mul_inplace(ctx->ggml_ctx, x, scale);
+            return ggml_add(ctx->ggml_ctx, scale, ggml_ext_ones(ctx, scale->ne[0], 1, 1, 1));
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            ggml_tensor* scale = get_weight(ctx);
+            x                  = ggml_rms_norm(ctx->ggml_ctx, x, eps);
+            x                  = ggml_mul_inplace(ctx->ggml_ctx, x, scale);
             return x;
         }
     };
@@ -285,13 +293,21 @@ namespace Krea2 {
             auto v = wv->forward(ctx, x);
             v      = ggml_reshape_4d(ctx->ggml_ctx, v, head_dim_, kv_heads, L, N);
 
-            q = qnorm->forward(ctx, q);
-            k = knorm->forward(ctx, k);
-
-            auto out = pe != nullptr ? Rope::attention(ctx, q, k, v, pe, mask)
-                                     : attention_no_rope(ctx, q, k, v, mask);
-            out      = ggml_mul(ctx->ggml_ctx, out, ggml_sigmoid(ctx->ggml_ctx, gate->forward(ctx, x)));
-            out      = wo->forward(ctx, out);
+            ggml_tensor* out = nullptr;
+#ifndef SD_USE_UPSTREAM_GGML
+            if (pe != nullptr && mask == nullptr && !ctx->weight_adapter) {
+                out = ggml_ext_sage_rope_attn(ctx, q, k, v, qnorm->get_weight(ctx), knorm->get_weight(ctx), pe,
+                                              qnorm->get_eps(), knorm->get_eps(), true, ctx->attn_type, 1.f / 128.f);
+            }
+#endif
+            if (out == nullptr) {
+                q   = qnorm->forward(ctx, q);
+                k   = knorm->forward(ctx, k);
+                out = pe != nullptr ? Rope::attention(ctx, q, k, v, pe, mask)
+                                    : attention_no_rope(ctx, q, k, v, mask);
+            }
+            out = ggml_mul(ctx->ggml_ctx, out, ggml_sigmoid(ctx->ggml_ctx, gate->forward(ctx, x)));
+            out = wo->forward(ctx, out);
             return out;
         }
     };

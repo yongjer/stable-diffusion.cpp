@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>stable-diffusion.cpp for RTX 40</title>
-<meta name="description" content="A fork of stable-diffusion.cpp that runs at 1.02x to 1.95x the speed of the original on an RTX 4060 Ti, with the same commands and model files.">
+<meta name="description" content="A fork of stable-diffusion.cpp that runs at 1.06x to 1.95x the speed of the original on an RTX 4060 Ti, with the same commands and model files.">
 <meta property="og:title" content="stable-diffusion.cpp for RTX 40">
-<meta property="og:description" content="1.02x to 1.95x the speed of the original on an RTX 4060 Ti. Same commands, same model files.">
+<meta property="og:description" content="1.06x to 1.95x the speed of the original on an RTX 4060 Ti. Same commands, same model files.">
 <meta property="og:image" content="https://yongjer.github.io/stable-diffusion.cpp/site/social.jpg">
 <meta property="og:url" content="https://yongjer.github.io/stable-diffusion.cpp/">
 <meta name="twitter:card" content="summary_large_image">
@@ -93,7 +93,7 @@ footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
 <div class="why">
 <div><strong>12.28 s to 5.88 s</strong><h3>Scaled FP8 models run as INT8</h3><p>Sampling time for FLUX.2 klein. At startup, the loader converts FP8 weights that come with scales to INT8 in memory. It takes about a second and leaves your file untouched. The original runs them as FP8, which this fork can also do.</p></div>
 <div><strong>0.95 s to 0.21 s</strong><h3>A new image decoder path</h3><p>Decode time for Z-Image-Turbo. The VAE runs in half precision with a memory layout that suits the GPU, on convolutions built with CUTLASS. It applies to FLUX.1-type VAEs. Others gain less, such as 0.97 s to 0.75 s for FLUX.2 klein.</p></div>
-<div><strong>49.78 s to 28.30 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for FIBO 2. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The norm and attention fusions work for Z-Image and FIBO 2 so far.</p></div>
+<div><strong>49.78 s to 28.30 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for FIBO 2. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The attention fusion works for Z-Image, FIBO 2, Krea 2, and MOSS-Image so far.</p></div>
 <div><strong>Upstream included</strong><h3>You do not give up features</h3><p>The fork merges the original regularly, most recently on 28 December 2026. New models and upstream speedups arrive here too, and the fork's own work goes on top.</p></div>
 </div>
 </div></section>
@@ -134,7 +134,7 @@ cmake --build build -j</pre>
 </main>
 
 <footer class="band"><div class="in">
-<p>Measured on 28 December 2026 against upstream commit 400a530, on one RTX 4060 Ti 16 GB. For each model, both programs were built with the same CUDA version (12.6 for Qwen-Image 2.1, 12.9 for the others) and got the same weights and flags. The Qwen-Image 2.1 weights are a locally converted finetune, so that result cannot be reproduced from public files alone. <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#benchmark-method">Full method</a>.</p>
+<p>Measured on 28 and 29 December 2026 against upstream commit 400a530, on one RTX 4060 Ti 16 GB. For each model, both programs were built with the same CUDA version (12.6 for Qwen-Image 2.1, 12.9 for the others) and got the same weights and flags. The Qwen-Image 2.1 weights are a locally converted finetune, so that result cannot be reproduced from public files alone. <a href="https://github.com/yongjer/stable-diffusion.cpp/blob/master/docs/rtx40.md#benchmark-method">Full method</a>.</p>
 <p>An independent fork of <a href="https://github.com/leejet/stable-diffusion.cpp">leejet/stable-diffusion.cpp</a>, not affiliated with it. It exists because of that project and its contributors. MIT license.</p>
 </div></footer>
 
@@ -146,10 +146,10 @@ const M=[
  {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[8.44,7.71],s:[6.11,5.75]}];
 const MORE=[
  {name:'FIBO 2',info:'INT8, 20 steps, CFG 5',t:[51.02,29.32]},
- {name:'MOSS-Image',info:'INT8, 20 steps, CFG 3',t:[20.30,19.86]},
+ {name:'MOSS-Image',info:'INT8, 20 steps, CFG 3',t:[20.32,18.03]},
  {name:'Ideogram 4.6',info:'INT8, 12 steps',t:[13.26,12.34]},
  {name:'FLUX.3 Image Klein',info:'Q8_0 as INT8, 16 steps',t:[10.26,8.69]},
- {name:'Krea 2 Turbo',info:'INT8, 8 steps',t:[9.57,9.31]},
+ {name:'Krea 2 Turbo',info:'INT8, 8 steps',t:[9.51,8.94]},
  {name:'Mage-Flow Turbo',info:'INT8, 4 steps. 4 of 5 original images were black',t:[1.30,1.10]}];
 const $=i=>document.getElementById(i),cv=[$('c0'),$('c1')],tm=[$('t0'),$('t1')],small=document.createElement('canvas');
 let cur=M[0],raf=0;
