@@ -91,8 +91,9 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
                              ggml_tensor* x,
                              ggml_tensor* w,
                              ggml_tensor* b,
-                             bool force_prec_f32 = false,
-                             float scale         = 1.f);
+                             bool force_prec_f32       = false,
+                             float scale               = 1.f,
+                             ggml_tensor* weight_scale = nullptr);
 
 ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                            ggml_tensor* x,

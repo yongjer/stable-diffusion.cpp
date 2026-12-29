@@ -436,8 +436,10 @@ been removed from ggml for CUDA and HIP. GEMM/SwiGLU/ConvRot chains are selected
 application INT8 extension before the standalone activation fusion.
 
 `src/core/cuda/affine.cu` registers FP32 `Mul(gate) -> Add(residual)`,
-`Concat -> [Permute] -> FP16 Copy`, and `Contiguous -> Scale -> Permute -> FP16
-Copy` fusions. Gate multiplication and residual addition retain separate FP32
+`SwiGLU -> Concat`, `Concat -> [Permute] -> FP16 Copy`, and `Contiguous -> Scale ->
+Permute -> FP16 Copy` fusions. `SwiGLU -> Concat` joins the attention output and the
+activated MLP of single-stream blocks in one pass; the quantizing INT8 fusion of the
+same pair in `int8.cu` has a higher priority. Gate multiplication and residual addition retain separate FP32
 rounding. Copy layouts and alignment requirements match the original CUDA
 kernels; unsupported layouts, external intermediate consumers, self-residual
 Add inputs, and fusion disabling retain ordinary operators. Internal in-place

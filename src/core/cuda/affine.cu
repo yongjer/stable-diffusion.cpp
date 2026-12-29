@@ -87,6 +87,41 @@ namespace SD_CUDA_NAMESPACE {
             }
             return 0;
         }
+        // Joins attention with SwiGLU(mlp) for the single-stream blocks of float and FP8 models. INT8 models take the
+        // quantizing fusion in int8.cu, which has a higher priority.
+        static int concat_swiglu_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (disabled() || first + 1 >= ggml_graph_n_nodes(g))
+                return 0;
+            const auto* glu    = ggml_graph_node(g, first);
+            const auto* concat = ggml_graph_node(g, first + 1);
+            if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] || concat->op != GGML_OP_CONCAT ||
+                concat->op_params[0] != 0 || concat->src[1] != glu || concat->src[0] == glu || concat->view_src || !bounded(concat))
+                return 0;
+            const ggml_tensor* tensors[] = {concat->src[0], glu->src[0], glu, concat};
+            for (const auto* tensor : tensors) {
+                if (tensor->type != GGML_TYPE_F32 || tensor->ne[2] != 1 || tensor->ne[3] != 1 || tensor->nb[0] != sizeof(float) ||
+                    tensor->nb[1] % sizeof(float4) || tensor->ne[0] % 4 || !aligned(tensor, sizeof(float4)))
+                    return 0;
+            }
+            return ggml_is_contiguous(concat) && glu->src[0]->ne[0] % 8 == 0 ? 2 : 0;
+        }
+        static __device__ __forceinline__ float swiglu(float gate, float up) {
+            return __fmul_rn(gate / (1.f + expf(-gate)), up);
+        }
+        static __global__ void concat_swiglu(const float4* prefix, const float4* gate, const float4* up, float4* dst, int64_t prefix4, int64_t width4, int64_t prefix_stride4, int64_t mlp_stride4, int64_t count4) {
+            const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= count4)
+                return;
+            const int64_t col = i % width4, row = i / width4;
+            if (col < prefix4) {
+                dst[i] = prefix[row * prefix_stride4 + col];
+                return;
+            }
+            const int64_t source = row * mlp_stride4 + col - prefix4;
+            const float4 g = gate[source], u = up[source];
+            dst[i] = make_float4(swiglu(g.x, u.x), swiglu(g.y, u.y), swiglu(g.z, u.z), swiglu(g.w, u.w));
+        }
         static __global__ void gated_residual(const float4* x, const float4* gate, const float4* residual, float4* dst, int64_t n4, int64_t count4) {
             const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count4)
@@ -144,6 +179,37 @@ namespace SD_CUDA_NAMESPACE {
             return GGML_STATUS_SUCCESS;
         }
         static void destroy(void*, void*) {}
+        static ggml_status concat_swiglu_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void*) {
+            const auto* dst = nodes[1];
+            // A fresh output cannot share storage with live inputs.
+            *workspace = dst->data || dst->buffer ? ggml_nbytes(dst) : 0;
+            return GGML_STATUS_SUCCESS;
+        }
+        static ggml_status concat_swiglu_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context))
+                return GGML_STATUS_FAILED;
+            auto stream        = static_cast<CUDAStream>(context.stream);
+            const auto* prefix = nodes[1]->src[0];
+            const auto* mlp    = nodes[0]->src[0];
+            auto* dst          = nodes[1];
+            const bool alias   = overlaps(dst, prefix) || overlaps(dst, mlp);
+            if (alias && !execution->workspace)
+                return GGML_STATUS_FAILED;
+            void* output         = alias ? ggml_backend_buffer_get_base(execution->workspace) : dst->data;
+            const auto* values   = static_cast<const float4*>(mlp->data);
+            const int64_t half4  = mlp->ne[0] / 8;
+            const bool swapped   = nodes[0]->op_params[1] != 0;
+            const int64_t count4 = ggml_nelements(dst) / 4;
+            concat_swiglu<<<unsigned((count4 + 255) / 256), 256, 0, stream>>>(
+                static_cast<const float4*>(prefix->data), values + (swapped ? half4 : 0), values + (swapped ? 0 : half4),
+                static_cast<float4*>(output), prefix->ne[0] / 4, dst->ne[0] / 4, int64_t(prefix->nb[1] / sizeof(float4)),
+                int64_t(mlp->nb[1] / sizeof(float4)), count4);
+            auto error = cuda_last_error();
+            if (error == cuda_success && alias)
+                error = cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream);
+            return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context))
@@ -156,7 +222,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto* residual = node->op == GGML_OP_MUL ? (dst->src[0] == node ? dst->src[1] : dst->src[0]) : nullptr;
             const bool gate      = residual != nullptr;
             const bool alias     = (overlaps(dst, a) && !(gate && dst->data == a->data)) || (b && overlaps(dst, b)) ||
-                                   (residual && overlaps(dst, residual) && dst->data != residual->data);
+                               (residual && overlaps(dst, residual) && dst->data != residual->data);
             if (alias && !execution->workspace)
                 return GGML_STATUS_FAILED;
             void* output          = alias ? ggml_backend_buffer_get_base(execution->workspace) : dst->data;
@@ -199,6 +265,18 @@ namespace SD_CUDA_NAMESPACE {
         desc.name = "sd.concat_cast." SD_CUDA_NAME ".v1";
         desc.op   = GGML_OP_CONCAT;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        {
+            ggml_ext_kernel_desc concat = {};
+            concat.abi_version          = GGML_EXT_ABI_VERSION;
+            concat.name                 = "sd.concat_swiglu." SD_CUDA_NAME ".v1";
+            concat.op                   = GGML_OP_GLU;
+            concat.priority             = 200;
+            concat.match                = sd_affine_cuda::concat_swiglu_match;
+            concat.prepare              = sd_affine_cuda::concat_swiglu_prepare;
+            concat.destroy              = sd_affine_cuda::destroy;
+            concat.execute              = sd_affine_cuda::concat_swiglu_execute;
+            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &concat, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        }
         desc.name = "sd.cont_scale_permute_cast." SD_CUDA_NAME ".v1";
         desc.op   = GGML_OP_CONT;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));

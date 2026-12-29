@@ -60,9 +60,10 @@ those values in range. Steps and CFG for each model are in the
 [README](../README.md#benchmark).
 
 This fork loads the FLUX.2 klein FP8 weights as INT8. With `--linear-type dit=raw` it
-needs 13.26 s. Upstream needed 11.74 s for this file at `0a45f1e`. Since then the
-FP8 weight scale runs as a separate multiplication, about 0.17 s per model call,
-and this fork inherited that in raw FP8 mode.
+needs 10.97 s. Upstream needed 11.74 s for this file at `0a45f1e`. Since then the
+FP8 weight scale runs there as a separate multiplication, about 0.11 s per model
+call. This fork passes the scale to the matrix multiplication, and joins the
+attention output and the MLP activation of single-stream blocks in one pass.
 
 INT8 changes the image. After one step, the result is closer to BF16 than the FP8
 path is, by 3 to 5 dB PSNR on three prompts. After eight steps small differences
@@ -129,11 +130,10 @@ Set `GGML_CUDA_DISABLE_FUSION=1` to turn fusions off when looking for a bug.
 
 1. Convert Q8_0 weights to INT8 ConvRot while loading. FLUX.3 Image Klein converts
    them again on every step, which takes about 60 of 652 ms.
-2. Fuse the FP8 weight scale again for `--linear-type dit=raw`.
-3. Measure the rest of the scoreboard.
-4. Extend the fusions to the DiT blocks of other models. The norm and attention
+2. Measure the rest of the scoreboard.
+3. Extend the fusions to the DiT blocks of other models. The norm and attention
    fusions are only wired into Z-Image and FIBO 2.
-5. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
+4. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
    per call, mostly FP32 residuals. This changes the output, so it needs an image
    review.
-6. Choose GEMM tiles from the SM count and the number of waves.
+5. Choose GEMM tiles from the SM count and the number of waves.

@@ -232,8 +232,7 @@ public:
             return out;
         }
         if (has_weight_scale) {
-            out = ggml_ext_linear(ctx, x, w, nullptr, force_prec_f32, scale);
-            out = ggml_mul(ctx->ggml_ctx, out, weight_scale);
+            out = ggml_ext_linear(ctx, x, w, nullptr, force_prec_f32, scale, weight_scale);
             if (ctx->weight_adapter) {
                 WeightAdapter::ForwardParams forward_params;
                 forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;

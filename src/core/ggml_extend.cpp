@@ -210,14 +210,26 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
                              ggml_tensor* w,
                              ggml_tensor* b,
                              bool force_prec_f32,
-                             float scale) {
+                             float scale,
+                             ggml_tensor* weight_scale) {
     auto ctx = runner_ctx->ggml_ctx;
     w        = ggml_ext_prepare_linear_weight(runner_ctx, w, x, force_prec_f32);
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
     }
+    bool scale_folded  = false;
     const auto mul_mat = [&](ggml_tensor* input) {
 #ifndef SD_USE_UPSTREAM_GGML
+        // ggml does not fuse MUL_MAT + MUL, so a separate scale costs another pass over the output.
+        if (weight_scale != nullptr && ggml_needs_scale(w->type) && runner_ctx->backend != nullptr) {
+            auto* scaled = ggml_mul_mat_ext(ctx, w, input, weight_scale, nullptr);
+            if (force_prec_f32)
+                ggml_prec_set_acc(scaled, GGML_PREC_F32);
+            if (ggml_backend_supports_op(runner_ctx->backend, scaled)) {
+                scale_folded = true;
+                return scaled;
+            }
+        }
         // The INT8 path accumulates in INT32 and rescales in FP32.
         if (runner_ctx->requantize_to_i8 && sd_ggml_requantize_i8_block(w->type).bytes && input->type == GGML_TYPE_F32 &&
             (sd_backend_is(runner_ctx->backend, "CUDA") ||
@@ -262,6 +274,9 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
     }
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
+    }
+    if (weight_scale != nullptr && !scale_folded) {
+        x = ggml_mul(ctx, x, weight_scale);
     }
     if (b != nullptr) {
         x = ggml_add_inplace(ctx, x, b);
