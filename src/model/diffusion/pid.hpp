@@ -86,7 +86,7 @@ namespace Pid {
                         num_lq_gates   = std::max<int64_t>(num_lq_gates, gate_index + 1);
                     }
                 }
-                if (name.find("patch_blocks.0.mlp_x.w1.weight") != std::string::npos) {
+                if (ends_with(name, "patch_blocks.0.mlp_x.w1.weight")) {
                     config.patch_mlp_hidden_dim = tensor_storage.ne[1];
                 }
             }
@@ -297,7 +297,7 @@ namespace Pid {
             auto qkv_dim     = qkv->ne[0] / 3;
             auto split_qkv   = [&](int i) {
                 return ggml_view_4d(ctx->ggml_ctx, qkv, head_dim, qkv_dim / head_dim, qkv->ne[1], qkv->ne[2] * qkv->ne[3],
-                                    head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * qkv_dim * qkv->nb[0]);
+                                      head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * qkv_dim * qkv->nb[0]);
             };
             auto q = split_qkv(0);
             auto k = split_qkv(1);
@@ -653,7 +653,7 @@ namespace Pid {
 
             int64_t effective_down_factor = config.lq_latent_down_factor / unpatchify_factor;
             float z_to_patch_ratio        = static_cast<float>(config.lq_sr_scale * effective_down_factor) /
-                                            static_cast<float>(config.patch_size);
+                                     static_cast<float>(config.patch_size);
             GGML_ASSERT(z_to_patch_ratio >= 1.0f);
             if (lq_latent->ne[0] != target_pW || lq_latent->ne[1] != target_pH) {
                 lq_latent = ggml_interpolate(ctx->ggml_ctx,

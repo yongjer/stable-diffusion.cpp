@@ -224,7 +224,7 @@ bool ModelManager::register_param_tensors(Resource& resource, ModelComponent com
         state->source_file       = source_file;
         state->source_version    = source_version;
         state->sources           = find_tensor_sources(*state, sources);
-        state->is_int8_weight    = !state->sources.empty() && state->sources.front().is_int8_tensorwise;
+        state->is_int8_weight    = !state->sources.empty() && tensor_loads_as_i8_rows(state->sources.front(), tensor->type);
         state->residency_mode    = residency_mode;
         state->compute_backend   = compute_backend;
         state->preferred_backend = params_backend;

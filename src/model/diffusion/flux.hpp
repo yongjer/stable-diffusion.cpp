@@ -137,7 +137,7 @@ namespace Flux {
                     LOG_VERBOSE("using patch size 32");
                     config.patch_size = 32;
                 }
-                if (name.find("img_in_patch.weight") != std::string::npos) {
+                if (ends_with(name, "img_in_patch.weight")) {
                     actual_radiance_patch_size = tensor_storage.ne[0];
                     LOG_VERBOSE("actual radiance patch size: %" PRId64, actual_radiance_patch_size);
                 }

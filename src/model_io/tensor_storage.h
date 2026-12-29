@@ -36,7 +36,7 @@ struct TensorStorage {
     int w4_convrot_kind         = 0;
     bool int8_convrot           = false;
     int int8_convrot_group_size = 0;
-    bool f8_to_i8               = false;  // rows or row scales that the loader derives from an FP8 weight
+    bool derived_i8             = false;  // the loader can derive INT8 rows, or their scales, from this storage
     int64_t ne[SD_MAX_DIMS]     = {1, 1, 1, 1, 1};
     int n_dims                  = 0;
 
@@ -150,6 +150,16 @@ inline bool tensor_storage_is_f8(const TensorStorage& tensor_storage) {
 #else
     return false;
 #endif
+}
+
+// Loading into dst_type converts the file data to INT8 rows, or to the scales of those rows (1D).
+// Modules that keep a derivable weight in its file type copy it as usual.
+inline bool tensor_derives_i8(const TensorStorage& tensor_storage, ggml_type dst_type) {
+    return tensor_storage.derived_i8 && (tensor_storage.n_dims == 1 || dst_type == GGML_TYPE_I8);
+}
+
+inline bool tensor_loads_as_i8_rows(const TensorStorage& tensor_storage, ggml_type dst_type) {
+    return tensor_storage.is_int8_tensorwise || (tensor_storage.derived_i8 && dst_type == GGML_TYPE_I8);
 }
 
 // A scaled float8 weight stores weight / weight_scale. When a type override converts it at load,

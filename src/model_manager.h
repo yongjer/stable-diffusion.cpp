@@ -282,6 +282,7 @@ public:
         r.model_loader_.set_n_threads(n_threads);
     }
     void set_enable_mmap(bool enabled) { resource().enable_mmap_ = enabled; }
+    bool mmap_enabled() const { return resource().enable_mmap_; }
     void set_segmented_compute_mode(enum sd_segmented_compute_t mode) { resource().segmented_compute_ = mode; }
     void set_prefetch_disabled(bool disabled) { resource().prefetch_disabled_ = disabled; }
     void set_shared_weights(std::string key) { manager_->set_shared_weights(resource(), std::move(key)); }

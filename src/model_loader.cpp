@@ -232,36 +232,63 @@ static bool read_weight_scale_values(const ModelFileData& fdata, const TensorSto
     return true;
 }
 
-// Rotates each scaled FP8 row by H256 and quantizes it with its own scale. Without dst only the
-// scales are computed. Matches a row-wise sd_ggml_rotate_convrot, but rotates several rows
-// together so that compilers can vectorize every butterfly.
-static void quantize_f8_rows_i8_convrot(const uint8_t* src,
-                                        ggml_type src_type,
-                                        int64_t nrows,
-                                        int64_t n_per_row,
-                                        const std::vector<float>& weight_scale,
-                                        int8_t* dst,
-                                        std::vector<float>& row_scales,
-                                        int n_threads) {
+// Rotates each row by H256 and quantizes it with its own scale. FP8 rows are multiplied by
+// weight_scale first; block-quantized rows have none. Without dst only the scales are computed.
+// Matches a row-wise sd_ggml_rotate_convrot, but rotates several rows together so that compilers
+// can vectorize every butterfly. Block-quantized rows use the butterfly order of the CUDA kernel in
+// requantize.cu, so loading them once gives the same bits as converting them on every step.
+static void quantize_rows_i8_convrot(const uint8_t* src,
+                                     ggml_type src_type,
+                                     int64_t nrows,
+                                     int64_t n_per_row,
+                                     const std::vector<float>& weight_scale,
+                                     int8_t* dst,
+                                     std::vector<float>& row_scales,
+                                     int n_threads) {
     constexpr int lanes       = 8;
     constexpr int group       = 256;
     constexpr float normalize = 1.f / 16.f;
 
+    const bool block_quantized = ggml_blck_size(src_type) > 1;
+    const size_t src_row_size  = ggml_row_size(src_type, n_per_row);
+    const auto to_float        = ggml_get_type_traits(src_type)->to_float;
     float decoded[256];
-    uint8_t codes[256];
-    for (int i = 0; i < 256; ++i)
-        codes[i] = static_cast<uint8_t>(i);
-    ggml_get_type_traits(src_type)->to_float(codes, decoded, 256);
+    if (!block_quantized) {
+        uint8_t codes[256];
+        for (int i = 0; i < 256; ++i)
+            codes[i] = static_cast<uint8_t>(i);
+        to_float(codes, decoded, 256);
+    }
+    // H4 is a Walsh-Hadamard transform with its two index bits swapped and index 3 negated.
+    int swapped[group];
+    float sign[group];
+    for (int i = 0; i < group; ++i) {
+        swapped[i] = ((i & 0x55) << 1) | ((i & 0xAA) >> 1);
+        sign[i]    = 1.f;
+        for (int digit = i; digit != 0; digit >>= 2) {
+            if ((digit & 3) == 3)
+                sign[i] = -sign[i];
+        }
+    }
     row_scales.resize(static_cast<size_t>(nrows));
 
     auto convert_rows = [&](int64_t first_row, int64_t last_row) {
         std::vector<float> values(static_cast<size_t>(n_per_row * lanes));
+        std::vector<float> decoded_row(static_cast<size_t>(block_quantized ? n_per_row : 0));
         for (int64_t row = first_row; row < last_row; row += lanes) {
             const int count = static_cast<int>(std::min<int64_t>(lanes, last_row - row));
             std::fill(values.begin(), values.end(), 0.f);
             for (int lane = 0; lane < count; ++lane) {
-                const float scale   = weight_scale[weight_scale.size() == 1 ? 0 : row + lane];
-                const uint8_t* code = src + (row + lane) * n_per_row;
+                const uint8_t* code = src + (row + lane) * src_row_size;
+                if (block_quantized) {
+                    to_float(code, decoded_row.data(), n_per_row);
+                    for (int64_t base = 0; base < n_per_row; base += group) {
+                        for (int i = 0; i < group; ++i)
+                            values[(base + i) * lanes + lane] = decoded_row[base + swapped[i]] * normalize * sign[i];
+                    }
+                    continue;
+                }
+                const float scale = weight_scale[weight_scale.size() == 1 ? 0 : row + lane];
                 float scaled[256];
                 for (int i = 0; i < 256; ++i)
                     scaled[i] = decoded[i] * scale * normalize;
@@ -269,7 +296,35 @@ static void quantize_f8_rows_i8_convrot(const uint8_t* src,
                     values[i * lanes + lane] = scaled[code[i]];
             }
             for (int64_t base = 0; base < n_per_row; base += group) {
-                for (int stride = 1; stride < group; stride *= 4) {
+                // Two radix-2 stages at a time. The separate output lets compilers vectorize it.
+                for (int stride = 1; block_quantized && stride < group; stride *= 4) {
+                    for (int i = 0; i < group; ++i) {
+                        if ((i / stride) % 4 != 0)
+                            continue;
+                        float* a = values.data() + (base + i) * lanes;
+                        float* b = a + stride * lanes;
+                        float* c = b + stride * lanes;
+                        float* d = c + stride * lanes;
+                        float out[4][lanes];
+                        for (int lane = 0; lane < lanes; ++lane) {
+                            const float ab_sum = a[lane] + b[lane], ab_diff = a[lane] - b[lane];
+                            const float cd_sum = c[lane] + d[lane], cd_diff = c[lane] - d[lane];
+                            out[0][lane] = ab_sum + cd_sum;
+                            out[1][lane] = ab_diff + cd_diff;
+                            out[2][lane] = ab_sum - cd_sum;
+                            out[3][lane] = ab_diff - cd_diff;
+                        }
+                        std::memcpy(a, out[0], sizeof(out[0]));
+                        std::memcpy(b, out[1], sizeof(out[1]));
+                        std::memcpy(c, out[2], sizeof(out[2]));
+                        std::memcpy(d, out[3], sizeof(out[3]));
+                    }
+                }
+                for (int i = 0; block_quantized && i < group; ++i) {
+                    for (int lane = 0; lane < lanes; ++lane)
+                        values[(base + i) * lanes + lane] *= sign[i];
+                }
+                for (int stride = 1; !block_quantized && stride < group; stride *= 4) {
                     for (int i = 0; i < group; ++i) {
                         if ((i / stride) % 4 != 0)
                             continue;
@@ -1066,7 +1121,7 @@ TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules) {
 void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_rules) {
     wtype_override_    = wtype;
     tensor_type_rules_ = tensor_type_rules;
-    restore_f8_linears();
+    restore_derived_linears();
     auto map_rules = parse_tensor_type_rules(tensor_type_rules);
     for (auto& [name, tensor_storage] : tensor_storage_map) {
         tensor_storage.expected_type = GGML_TYPE_COUNT;
@@ -1091,69 +1146,94 @@ void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_ru
     ++revision_;
 }
 
-void ModelLoader::set_f8_linears_to_i8(bool enabled) {
-    if (f8_linears_to_i8_ == enabled)
+void ModelLoader::set_linears_to_i8(bool f8, bool quantized) {
+    if (f8_linears_to_i8_ == f8 && quantized_linears_to_i8_ == quantized)
         return;
-    f8_linears_to_i8_ = enabled;
+    f8_linears_to_i8_        = f8;
+    quantized_linears_to_i8_ = quantized;
     set_wtype_override(wtype_override_, tensor_type_rules_);
 }
 
-void ModelLoader::restore_f8_linears() {
+void ModelLoader::restore_derived_linears() {
     for (const auto& [name, linear] : derived_i8_linears_) {
-        auto& weight                        = tensor_storage_map.at(name);
-        weight.f8_to_i8                     = false;
-        weight.is_int8_tensorwise           = false;
-        weight.int8_convrot                 = false;
-        weight.int8_convrot_group_size      = 0;
-        tensor_storage_map[name + "_scale"] = linear->file_scale;
+        auto& weight                   = tensor_storage_map.at(name);
+        const bool has_file_scale      = weight.is_int8_tensorwise;
+        weight.derived_i8              = false;
+        weight.is_int8_tensorwise      = false;
+        weight.int8_convrot            = false;
+        weight.int8_convrot_group_size = 0;
+        if (has_file_scale)
+            tensor_storage_map[name + "_scale"] = linear->file_scale;
+        else
+            tensor_storage_map.erase(name + "_scale");
     }
     derived_i8_linears_.clear();
 }
 
 void ModelLoader::derive_i8_linears() {
 #ifndef SD_USE_UPSTREAM_GGML
-    if (!f8_linears_to_i8_)
+    if (!f8_linears_to_i8_ && !quantized_linears_to_i8_)
         return;
+    constexpr int group = 256;
+    size_t f8_count = 0, quantized_count = 0;
     std::vector<TensorStorage> row_scales;
     for (auto& [name, weight] : tensor_storage_map) {
-        if (weight.type != GGML_TYPE_F8_E4M3 || weight.expected_type != GGML_TYPE_COUNT || weight.index_in_zip >= 0 ||
-            weight.n_dims != 2 || weight.ne[0] % 256 != 0 || !ends_with(name, ".weight") ||
-            weight.ne[1] <= 0 || contains(name, "adaln_proj.") ||  // MiniMax-H3 keeps its modulation in F32
-            !tensor_should_be_converted(weight, GGML_TYPE_Q8_0)) {
+        if (weight.expected_type != GGML_TYPE_COUNT || weight.index_in_zip >= 0 || weight.n_dims != 2 ||
+            weight.ne[0] % group != 0 || weight.ne[1] <= 0 || !ends_with(name, ".weight")) {
             continue;
         }
-        // Quantizers write a scale only for linear layers, so it separates them from other matrices.
+        auto linear      = std::make_shared<DerivedI8Linear>();
         const auto scale = tensor_storage_map.find(name + "_scale");
-        if (scale == tensor_storage_map.end())
-            continue;
-        const auto& storage = scale->second;
-        if ((storage.type != GGML_TYPE_F32 && storage.type != GGML_TYPE_F16 && storage.type != GGML_TYPE_BF16) || storage.is_f64 ||
-            storage.file_index != weight.file_index || (storage.nelements() != 1 && storage.nelements() != weight.ne[1])) {
+        if (quantized_linears_to_i8_ && ggml_is_quantized(weight.type)) {
+            // Smaller types convert on every step instead, because INT8 rows would need more memory.
+            // Split projections have more parts under numbered names, and CUDA's INT8 GEMM needs four-row groups.
+            const auto block = sd_ggml_requantize_i8_block(weight.type);
+            if (block.bytes == 0 || block.bytes < static_cast<size_t>(block.size) || weight.ne[1] % 4 != 0 ||
+                scale != tensor_storage_map.end() || tensor_storage_map.count(name + ".1") != 0) {
+                continue;
+            }
+            ++quantized_count;
+        } else if (f8_linears_to_i8_ && weight.type == GGML_TYPE_F8_E4M3) {
+            // Quantizers write a scale only for linear layers, so it separates them from other matrices.
+            if (scale == tensor_storage_map.end() || contains(name, "adaln_proj.") ||  // MiniMax-H3 keeps its modulation in F32
+                !tensor_should_be_converted(weight, GGML_TYPE_Q8_0)) {
+                continue;
+            }
+            const auto& storage = scale->second;
+            if ((storage.type != GGML_TYPE_F32 && storage.type != GGML_TYPE_F16 && storage.type != GGML_TYPE_BF16) || storage.is_f64 ||
+                storage.file_index != weight.file_index || (storage.nelements() != 1 && storage.nelements() != weight.ne[1])) {
+                continue;
+            }
+            linear->file_scale        = storage;
+            weight.expected_type      = GGML_TYPE_I8;
+            weight.is_int8_tensorwise = true;
+            ++f8_count;
+        } else {
             continue;
         }
-        auto linear        = std::make_shared<DerivedI8Linear>();
-        linear->file_scale = storage;
-        // The FP8 type of the derived scales keeps every raw copy and file mapping away from them.
-        TensorStorage derived_scale = weight;
-        derived_scale.name          = name + "_scale";
-        derived_scale.expected_type = GGML_TYPE_F32;
-        derived_scale.f8_to_i8      = true;
-        derived_scale.n_dims        = 1;
-        derived_scale.ne[0]         = weight.ne[1];
-        derived_scale.ne[1]         = 1;
-        row_scales.push_back(std::move(derived_scale));
-
-        weight.expected_type           = GGML_TYPE_I8;
-        weight.f8_to_i8                = true;
-        weight.is_int8_tensorwise      = true;
+        weight.derived_i8              = true;
         weight.int8_convrot            = true;
-        weight.int8_convrot_group_size = 256;
+        weight.int8_convrot_group_size = group;
+
+        // The file type of the derived scales keeps every raw copy and file mapping away from them.
+        TensorStorage derived_scale           = weight;
+        derived_scale.name                    = name + "_scale";
+        derived_scale.expected_type           = GGML_TYPE_F32;
+        derived_scale.is_int8_tensorwise      = false;
+        derived_scale.int8_convrot            = false;
+        derived_scale.int8_convrot_group_size = 0;
+        derived_scale.n_dims                  = 1;
+        derived_scale.ne[0]                   = weight.ne[1];
+        derived_scale.ne[1]                   = 1;
+        row_scales.push_back(std::move(derived_scale));
         derived_i8_linears_.emplace(name, std::move(linear));
     }
     for (auto& scale : row_scales)
         tensor_storage_map[scale.name] = std::move(scale);
-    if (!derived_i8_linears_.empty())
-        LOG_INFO("loading %zu FP8 linear layers as INT8 ConvRot", derived_i8_linears_.size());
+    if (f8_count > 0)
+        LOG_INFO("loading %zu FP8 linear layers as INT8 ConvRot", f8_count);
+    if (quantized_count > 0)
+        LOG_INFO("loading up to %zu quantized linear layers as INT8 ConvRot", quantized_count);
 #endif
 }
 
@@ -1555,13 +1635,13 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         }
         // Converting the rows also yields their scales, so take the rows first.
         std::stable_partition(tensors_to_process.begin(), tensors_to_process.end(), [](const TensorStorage* tensor) {
-            return !tensor->f8_to_i8 || !ends_with(tensor->name, ".weight_scale");
+            return !tensor->derived_i8 || !ends_with(tensor->name, ".weight_scale");
         });
 
         std::unordered_map<std::string, std::vector<float>> folded_weight_scales;
         bool scales_failed = false;
         for (const TensorStorage* weight : tensors_to_process) {
-            if (!tensor_storage_is_f8(*weight) || weight->f8_to_i8 || weight->expected_type == GGML_TYPE_COUNT || !ends_with(weight->name, ".weight")) {
+            if (!tensor_storage_is_f8(*weight) || weight->derived_i8 || weight->expected_type == GGML_TYPE_COUNT || !ends_with(weight->name, ".weight")) {
                 continue;
             }
             const auto [scale_file, scale] = find_storage(weight->name + "_scale");
@@ -1722,7 +1802,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         return true;
                     };
 
-                    if (tensor_storage.f8_to_i8) {
+                    if (tensor_derives_i8(tensor_storage, dst_tensor->type) || (tensor_storage.derived_i8 && tensor_storage.is_int8_tensorwise)) {
                         const bool wants_scales = ends_with(tensor_storage.name, ".weight_scale");
                         const auto weight_name  = wants_scales ? tensor_storage.name.substr(0, tensor_storage.name.size() - 6) : tensor_storage.name;
                         const auto& weight      = tensor_storage_map.at(weight_name);
@@ -1746,16 +1826,16 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                             nbytes_to_read = weight.nbytes_to_read();
                             read_buffer.resize(nbytes_to_read);
                             t0 = ggml_time_ms();
-                            if (!read_weight_scale_values(fdata, linear.file_scale, file_scale) ||
+                            if ((weight.is_int8_tensorwise && !read_weight_scale_values(fdata, linear.file_scale, file_scale)) ||
                                 !read_data((char*)read_buffer.data(), nbytes_to_read)) {
                                 failed = true;
                                 break;
                             }
                             t1 = ggml_time_ms();
                             read_time_ms.fetch_add(t1 - t0);
-                            quantize_f8_rows_i8_convrot(read_buffer.data(), weight.type, weight.ne[1], weight.ne[0], file_scale,
-                                                        wants_scales ? nullptr : static_cast<int8_t*>(output), linear.row_scales,
-                                                        num_threads_to_use / n_threads);
+                            quantize_rows_i8_convrot(read_buffer.data(), weight.type, weight.ne[1], weight.ne[0], file_scale,
+                                                     wants_scales ? nullptr : static_cast<int8_t*>(output), linear.row_scales,
+                                                     num_threads_to_use / n_threads);
                             convert_time_ms.fetch_add(ggml_time_ms() - t1);
                             bytes_processed.fetch_add((uint64_t)nbytes_to_read);
                         }

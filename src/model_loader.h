@@ -79,10 +79,10 @@ private:
         std::map<std::string, std::string> metadata;
     };
 
-    // An FP8 linear that is loaded as rotated INT8 rows. The scales stay cached because the
+    // A linear that is loaded as rotated INT8 rows. The scales stay cached because the
     // residency manager may load them without the rows.
     struct DerivedI8Linear {
-        TensorStorage file_scale;
+        TensorStorage file_scale;  // only FP8 weights have one
         std::mutex mutex;
         std::vector<float> row_scales;
     };
@@ -92,7 +92,8 @@ private:
     bool names_converted_     = false;
     ggml_type wtype_override_ = GGML_TYPE_COUNT;
     std::string tensor_type_rules_;
-    bool f8_linears_to_i8_ = false;
+    bool f8_linears_to_i8_        = false;
+    bool quantized_linears_to_i8_ = false;
     std::map<std::string, std::shared_ptr<DerivedI8Linear>> derived_i8_linears_;
     std::vector<FileStamp> parsed_dependencies_;
     std::map<std::string, std::set<std::string>> parsed_tensor_names_;
@@ -103,7 +104,7 @@ private:
     void rebuild_catalog();
     void invalidate_file_data();
     void derive_i8_linears();
-    void restore_f8_linears();
+    void restore_derived_linears();
 
 protected:
     SDVersion version_ = VERSION_COUNT;
@@ -160,8 +161,10 @@ public:
     const std::map<std::string, std::string>& get_metadata() const { return metadata_; }
     void set_n_threads(int n_threads);
     void set_wtype_override(ggml_type wtype, std::string tensor_type_rules = "");
-    // Loads eligible FP8 E4M3 linears as INT8 ConvRot weights. Explicit type rules take precedence.
-    void set_f8_linears_to_i8(bool enabled);
+    // Loads eligible linears as INT8 ConvRot weights: scaled FP8 E4M3, and block-quantized types that do
+    // not grow. Only Linear asks for the latter; other modules still get the type in the file.
+    // Explicit type rules take precedence.
+    void set_linears_to_i8(bool f8, bool quantized);
     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                               std::set<std::string> ignore_tensors = {},

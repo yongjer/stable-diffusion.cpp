@@ -52,8 +52,8 @@ INT8 in advance.
 | FIBO 2 dev, INT8 ConvRot | 20, 5 | 12.9 | 51.02 | **29.32** | **1.74x** |
 | Z-Image-Turbo, INT8 ConvRot | 8, 1 | 12.9 | 6.05 | **4.30** | **1.41x** |
 | Mage-Flow Turbo, INT8 ConvRot | 4, 1 | 12.9 | 1.30 (black images) | **1.10** | **1.18x** |
+| FLUX.3 Image Klein, Q8_0 run as INT8 | 16, 1 | 12.9 | 10.26 | **8.69** | **1.18x** |
 | Qwen-Image 2.1, INT8 ConvRot, 8-step LoRA | 8, 1 | 12.6 | 8.44 | **7.71** | **1.09x** |
-| FLUX.3 Image Klein, Q8_0 run as INT8 | 16, 1 | 12.9 | 10.21 | **9.45** | **1.08x** |
 | Ideogram 4.6, INT8 ConvRot | 12, 1 | 12.9 | 13.26 | **12.34** | **1.07x** |
 | Krea 2 Turbo, INT8 ConvRot | 8, 1 | 12.9 | 9.57 | **9.31** | **1.03x** |
 | MOSS-Image SFT, INT8 ConvRot | 20, 3 | 12.9 | 20.30 | **19.86** | **1.02x** |

@@ -387,7 +387,9 @@ namespace sd::dgl::models {
         const bool i8_requested = params.linear_i8 && (sd_backend_is(backend, "ROCm") || sd_backend_is(backend, "MUSA") || sd_backend_is(backend, "Vulkan"));
         if (module == SDBackendModule::DIFFUSION && backend_manager.runtime_backends(module).size() == 1 && !params.linear_raw &&
             (sd_backend_is(backend, "CUDA") || i8_requested)) {
-            loader.set_f8_linears_to_i8(true);
+            // Weights that are read from the file again on every step convert faster on the GPU.
+            const bool rereads_file = model_.model_weights->mmap_enabled() || backend_manager.params_backend_is_disk(module);
+            loader.set_linears_to_i8(true, params.linear_i8 && !rereads_file);
         }
         return model_.model_weights->set_loader(std::move(loader)) && rebuild();
     }

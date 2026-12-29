@@ -204,6 +204,16 @@ per step. INT8 changes the image. Use `--linear-type dit=raw` to keep the FP8 pa
 Explicit type rules take precedence. FP8 weights without a `weight_scale`, FP8 text
 encoders, and row-split models keep the FP8 path.
 
+With `--linear-type dit=i8`, Q8_0 and Q8_K linear layers of the diffusion model are
+also converted once, while loading. INT8 rows are slightly smaller than either type.
+The runtime conversion described below still applies to smaller types, which would
+need more memory as INT8, to other modules, to split projections, and to models that
+use `--mmap`, a disk parameter backend, or several GPUs.
+
+The one-time conversion takes about a second for a 6 GB model, and every step is faster
+after it. With `--max-vram` or `--offload-to-cpu` it also slows down the first load, so a
+single short CLI run can take longer overall. A server gains from the second image on.
+
 Use module assignments to apply a mode selectively. For example,
 `--linear-type dit=i8` selects runtime conversion for the diffusion module.
 The text encoder and other modules use `auto`. Use `--linear-type i8,te=raw` to

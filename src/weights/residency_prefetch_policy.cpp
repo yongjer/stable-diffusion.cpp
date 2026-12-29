@@ -33,7 +33,7 @@ namespace sd::weights {
         for (const auto& source : state.sources) {
             if (source.index_in_zip >= 0)
                 return SIZE_MAX;
-            if (source.f8_to_i8) {
+            if (tensor_derives_i8(source, state.tensor->type)) {
                 // The scales come with the rows. Loading them alone would convert the whole weight.
                 return state.tensor->type == GGML_TYPE_I8 ? static_cast<size_t>(source.nbytes()) * 3 : SIZE_MAX;
             }

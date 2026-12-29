@@ -28,7 +28,8 @@ Convert the text encoder:
 - Weights in the [INT8 ConvRot format](guides/int8_convrot.md).
 - Scaled FP8 diffusion weights need no option. They are converted to INT8 ConvRot
   once while loading, which adds about a second. `--linear-type dit=raw` turns this off.
-- `--linear-type dit=i8` for models that only exist as GGUF. It converts on every
+- `--linear-type dit=i8` for models that only exist as GGUF. Q8_0 weights are converted
+  once while loading, which adds about a second. Smaller types are converted on every
   step, at a small cost.
 - `sd-server --eager-load` for more than one image.
 
@@ -48,8 +49,8 @@ Median of the warm images, in seconds. The last two columns are for this fork.
 | FIBO 2 dev | 51.02 | 29.32 | 49.78 to 28.30 | 0.98 to 0.76 | 12.9 |
 | Z-Image-Turbo | 6.05 | 4.30 | 4.93 to 3.93 | 0.95 to 0.21 | 12.9 |
 | Mage-Flow Turbo | 1.30 | 1.10 | 1.04 to 0.78 | 0.17 to 0.16 | 12.9 |
+| FLUX.3 Image Klein, Q8_0 file | 10.26 | 8.69 | 9.13 to 7.79 | 0.95 to 0.73 | 12.9 |
 | Qwen-Image 2.1 | 8.44 | 7.71 | 6.11 to 5.75 | 1.74 to 1.39 | 12.6 |
-| FLUX.3 Image Klein, Q8_0 file | 10.21 | 9.45 | 9.09 to 8.55 | 0.95 to 0.73 | 12.9 |
 | Ideogram 4.6 | 13.26 | 12.34 | 11.83 to 11.15 | 0.99 to 0.77 | 12.9 |
 | Krea 2 Turbo | 9.57 | 9.31 | 8.03 to 7.86 | 1.06 to 0.96 | 12.9 |
 | MOSS-Image SFT | 20.30 | 19.86 | 19.17 to 18.95 | 0.95 to 0.73 | 12.9 |
@@ -128,12 +129,10 @@ Set `GGML_CUDA_DISABLE_FUSION=1` to turn fusions off when looking for a bug.
 
 ## Next targets
 
-1. Convert Q8_0 weights to INT8 ConvRot while loading. FLUX.3 Image Klein converts
-   them again on every step, which takes about 60 of 652 ms.
-2. Measure the rest of the scoreboard.
-3. Extend the fusions to the DiT blocks of other models. The norm and attention
+1. Measure the rest of the scoreboard.
+2. Extend the fusions to the DiT blocks of other models. The norm and attention
    fusions are only wired into Z-Image and FIBO 2.
-4. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
+3. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
    per call, mostly FP32 residuals. This changes the output, so it needs an image
    review.
-5. Choose GEMM tiles from the SM count and the number of waves.
+4. Choose GEMM tiles from the SM count and the number of waves.

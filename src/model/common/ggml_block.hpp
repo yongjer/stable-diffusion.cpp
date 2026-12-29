@@ -91,9 +91,12 @@ protected:
         auto weight_storage     = tensor_storage_map.find(prefix + "weight");
         w4_convrot_kind         = weight_storage != tensor_storage_map.end() ? weight_storage->second.w4_convrot_kind : 0;
 
-        const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
+        // The loader can turn a quantized weight into INT8 rows, but only for a layer that asks for them.
+        const bool can_derive_i8      = weight_storage != tensor_storage_map.end() && weight_storage->second.derived_i8 && !weight_storage->second.is_int8_tensorwise;
+        const bool derive_i8          = can_derive_i8 && !force_f32;
+        const bool is_int8_tensorwise = derive_i8 || (weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise);
         const bool is_comfy_quant     = is_int8_tensorwise || w4_convrot_kind != 0;
-        enum ggml_type wtype          = get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
+        enum ggml_type wtype          = derive_i8 ? GGML_TYPE_I8 : get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
         if (!is_comfy_quant && (in_features % ggml_blck_size(wtype) != 0 || force_f32)) {
             wtype = GGML_TYPE_F32;
         }
@@ -110,7 +113,7 @@ protected:
         const bool fold_weight_scale = weight_storage != tensor_storage_map.end() &&
                                        weight_scale_storage != tensor_storage_map.end() &&
                                        tensor_folds_weight_scale(weight_storage->second, wtype);
-        if (weight_scale_storage != tensor_storage_map.end() && !fold_weight_scale) {
+        if (weight_scale_storage != tensor_storage_map.end() && !fold_weight_scale && can_derive_i8 == derive_i8) {
             const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
             params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
             has_weight_scale              = true;
