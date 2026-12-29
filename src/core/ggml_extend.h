@@ -243,7 +243,9 @@ ggml_tensor* ggml_ext_sage_rope_attn(GGMLRunnerContext* runner_ctx,
                                      float eps_k,
                                      bool interleaved,
                                      SDAttentionType attn_type,
-                                     float kv_scale = 1.0f);
+                                     float kv_scale        = 1.0f,
+                                     ggml_tensor* k_prefix = nullptr,
+                                     ggml_tensor* v_prefix = nullptr);
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]

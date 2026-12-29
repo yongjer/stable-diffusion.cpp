@@ -266,6 +266,10 @@ struct SDSageRopeAttentionParams {
     int32_t interleaved;
 };
 
+// QK RMSNorm + RoPE + SageAttention. Inputs, all F32: q [D, Hq, L, N], k and v [D, Hk, L, N], the
+// two RMSNorm weights [D] and the RoPE matrices [2, 2, pairs, L], with D 128 or 256. Optionally the
+// keys and values [D, Hk, P, N] of a cached prefix that precedes k and v; its keys are already
+// normalized and rotated. Output: F32 [D, Hq, L, N].
 ggml_ext_op_t sd_ggml_sage_rope_attn_op();
 
 bool sd_ggml_sage_rope_attn_describe(const ggml_tensor* node, SDSageRopeAttentionParams* params);

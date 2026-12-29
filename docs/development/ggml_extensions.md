@@ -844,6 +844,11 @@ from `sd.sage_mask_class.v1`, which marks each 64-key block of each row group
 as skipped, unmasked, or partially masked. The F16 mask and its classification
 are cached per graph, so layers that share a mask classify it once.
 
+`ggml_ext_sage_rope_attn` constructs `sd.sage_rope_attn.v1`, which also applies the QK
+RMSNorm and RoPE. Its optional last two inputs are the keys and values of a cached prefix,
+with keys already normalized and rotated. Only the CUDA SageAttention2/2++ kernels support it;
+the function returns null elsewhere and the caller builds the separate operations.
+
 `src/core/cuda/sage_attention.cu` adapts the ggml node to the ggml-independent
 launchers in `src/core/cuda/sage_kernels.cuh`; the `sageattention/` device headers
 hold the attention kernels, including the INT8 P·V kernel in `attn_int8.cuh`. Quantization and temporary attention output use scheduler

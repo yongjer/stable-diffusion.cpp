@@ -47,7 +47,7 @@ same layer shapes on devices with compatible INT8 and FP16 cooperative matrices.
 
 | CLI option | Minimum CUDA GPU | When to try it |
 | --- | --- | --- |
-| `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128. Selects the highest supported [SageAttention version](sage_attention.md). |
+| `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128, and 256 with `sage2` or `sage2++`. Selects the highest supported [SageAttention version](sage_attention.md). |
 | `--attn-type int8` or `--attn-type i8` | SM75 | Head dimensions up to 256, including layers with supported additive masks |
 | `--attn-type spark` | SM80 | Long video sequences in Wan 2.1/2.2, LTX-2 and MiniMax H3 |
 

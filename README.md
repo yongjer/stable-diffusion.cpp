@@ -28,8 +28,8 @@ from running the FP8 file as INT8. Kept in FP8, this fork needs 10.97 s.
   with a half-precision decoder for FLUX.1-type VAEs. Other VAEs gain less.
 - **Less waiting on memory.** Fused CUDA kernels for projections, RMSNorm, RoPE,
   SageAttention, SwiGLU, and quantization pass results on directly instead of writing
-  and rereading them. The attention fusion works for Z-Image, FIBO 2, Krea 2, and
-  MOSS-Image so far.
+  and rereading them. The attention fusion works for Z-Image, FIBO 2, Ideogram 4.6,
+  Qwen-Image 2.1, Krea 2, and MOSS-Image so far.
 - **You keep the original's features.** Upstream is merged regularly, most recently on
   2026-12-28, so its new models and speedups are here too.
 - **AI agents are welcome contributors.** The original allows AI help if a human
@@ -52,11 +52,11 @@ INT8 in advance.
 | FLUX.2 klein base 4B, FP8 | 8, 4 | 12.9 | 13.59 | **6.96** | **1.95x** |
 | FIBO 2 dev, INT8 ConvRot | 20, 5 | 12.9 | 51.02 | **29.32** | **1.74x** |
 | Z-Image-Turbo, INT8 ConvRot | 8, 1 | 12.9 | 6.05 | **4.30** | **1.41x** |
+| Ideogram 4.6, INT8 ConvRot | 12, 1 | 12.9 | 13.56 | **10.15** | **1.34x** |
 | Mage-Flow Turbo, INT8 ConvRot | 4, 1 | 12.9 | 1.30 (black images) | **1.10** | **1.18x** |
 | FLUX.3 Image Klein, Q8_0 run as INT8 | 16, 1 | 12.9 | 10.26 | **8.69** | **1.18x** |
+| Qwen-Image 2.1, INT8 ConvRot, 8-step LoRA | 8, 1 | 12.6 | 8.48 | **7.46** | **1.14x** |
 | MOSS-Image SFT, INT8 ConvRot | 20, 3 | 12.9 | 20.32 | **18.03** | **1.13x** |
-| Qwen-Image 2.1, INT8 ConvRot, 8-step LoRA | 8, 1 | 12.6 | 8.44 | **7.71** | **1.09x** |
-| Ideogram 4.6, INT8 ConvRot | 12, 1 | 12.9 | 13.26 | **12.34** | **1.07x** |
 | Krea 2 Turbo, INT8 ConvRot | 8, 1 | 12.9 | 9.51 | **8.94** | **1.06x** |
 
 For FLUX.2 klein, this fork converts the FP8 weights to INT8 while loading, which

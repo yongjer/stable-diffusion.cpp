@@ -1135,33 +1135,43 @@ bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* 
 }
 
 static bool sage_rope_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
-    if (count != 6 || !attributes)
+    if ((count != 6 && count != 8) || !attributes)
         return false;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < count; ++i) {
         if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32)
             return false;
     }
     SDSageRopeAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
-    const auto* q  = inputs[0];
-    const auto* k  = inputs[1];
-    const auto* v  = inputs[2];
-    const auto* qw = inputs[3];
-    const auto* kw = inputs[4];
-    const auto* pe = inputs[5];
-    if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 ||
+    const auto* q   = inputs[0];
+    const auto* k   = inputs[1];
+    const auto* v   = inputs[2];
+    const auto* qw  = inputs[3];
+    const auto* kw  = inputs[4];
+    const auto* pe  = inputs[5];
+    const int64_t d = q->ne[0];
+    if ((d != 128 && d != 256) || k->ne[0] != d || v->ne[0] != d ||
         q->ne[1] <= 0 || k->ne[1] <= 0 || q->ne[1] % k->ne[1] != 0 ||
         q->ne[2] <= 0 || k->ne[2] <= 0 || q->ne[2] != k->ne[2] ||
         q->ne[3] <= 0 || k->ne[3] != q->ne[3] ||
         !ggml_are_same_shape(k, v) ||
-        qw->ne[0] != 128 || ggml_nelements(qw) != 128 || !ggml_is_contiguous(qw) ||
-        kw->ne[0] != 128 || ggml_nelements(kw) != 128 || !ggml_is_contiguous(kw) ||
+        qw->ne[0] != d || ggml_nelements(qw) != d || !ggml_is_contiguous(qw) ||
+        kw->ne[0] != d || ggml_nelements(kw) != d || !ggml_is_contiguous(kw) ||
         !ggml_is_contiguous(pe) || pe->ne[0] != 2 || pe->ne[1] != 2 ||
-        pe->ne[2] <= 0 || pe->ne[2] > 64 || pe->ne[3] != q->ne[2] ||
-        (params.interleaved != 1 && (params.interleaved != 0 || pe->ne[2] != 64)) || !(params.eps_q > 0.f) || !(params.eps_k > 0.f) || !(params.scale > 0.f) ||
+        pe->ne[2] <= 0 || pe->ne[2] > d / 2 || pe->ne[3] != q->ne[2] ||
+        (params.interleaved != 1 && (params.interleaved != 0 || pe->ne[2] != d / 2)) || !(params.eps_q > 0.f) || !(params.eps_k > 0.f) || !(params.scale > 0.f) ||
         !std::isfinite(params.v_scale) || params.v_scale <= 0.f)
         return false;
-    for (const auto* t : {q, k, v}) {
+    if (count == 8) {
+        const auto* prefix = inputs[6];
+        if (prefix->ne[0] != d || prefix->ne[1] != k->ne[1] || prefix->ne[2] <= 0 || prefix->ne[3] != k->ne[3] ||
+            !ggml_are_same_shape(prefix, inputs[7]))
+            return false;
+    }
+    for (int i : {0, 1, 2, 6, 7}) {
+        if (i >= count)
+            break;
+        const auto* t = inputs[i];
         if (t->nb[0] != sizeof(float) || t->nb[1] % sizeof(float) || t->nb[2] % sizeof(float) || t->nb[3] % sizeof(float))
             return false;
     }
@@ -1180,11 +1190,14 @@ ggml_ext_op_t sd_ggml_sage_rope_attn_op() {
 }
 
 bool sd_ggml_sage_rope_attn_describe(const ggml_tensor* node, SDSageRopeAttentionParams* params) {
-    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_rope_attn_op() || !ggml_is_contiguous(node) || node->src[6])
+    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_rope_attn_op() || !ggml_is_contiguous(node))
+        return false;
+    const int count = node->src[6] ? 8 : 6;
+    if (node->src[count])
         return false;
     const auto* attributes = ggml_ext_op_attributes(node);
     ggml_ext_tensor_desc output;
-    if (!sage_rope_attn_infer(node->src, 6, attributes, &output) || node->type != output.type ||
+    if (!sage_rope_attn_infer(node->src, count, attributes, &output) || node->type != output.type ||
         std::memcmp(output.ne, node->ne, sizeof(output.ne)) != 0)
         return false;
     std::memcpy(params, attributes, sizeof(*params));

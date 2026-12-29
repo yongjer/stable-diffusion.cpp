@@ -107,7 +107,9 @@ namespace sd_cuda {
             if (device.cc < 75 || device.compiled_cc < 75 || q->ne[0] > 256 || !(params.scale > 0.0f))
                 return false;
         } else {
-            if (device.cc < 80 || device.compiled_cc < 80 || op->src[3] || q->ne[0] > 128)
+            // The FP8 kernels also take a head dimension of 256, but no padding up to it.
+            const bool fp8 = mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS;
+            if (device.cc < 80 || device.compiled_cc < 80 || op->src[3] || (q->ne[0] > 128 && !(fp8 && q->ne[0] == 256)))
                 return false;
             if (mode == GGML_SAGE_ATTN_3 && !device.fp4)
                 return false;
@@ -127,9 +129,10 @@ namespace sd_cuda {
         return padded * GGML_PAD(k->ne[1], tile) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
     }
 
+    // The RoPE quantizers in rope.cu stop at a head dimension of 128.
     static bool sage_fp8_supported(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
         SDSageAttentionParams params;
-        if (attn->ne[3] != 1 || !sd_ggml_sage_attn_describe(attn, &params))
+        if (attn->ne[3] != 1 || attn->ne[0] > 128 || !sd_ggml_sage_attn_describe(attn, &params))
             return false;
         const auto kernel = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
         return (kernel == sage::Kernel::Fp8 || kernel == sage::Kernel::Fp8PlusPlus) && sage_supports(device, attn, user_data);
@@ -379,8 +382,9 @@ namespace sd_cuda {
         const auto* k = op->src[1];
         if ((reinterpret_cast<uintptr_t>(op->data) & 15) || q->ne[1] * q->ne[3] > 65535 || k->ne[1] * k->ne[3] > 65535)
             return false;
-        return int64_t(128) * GGML_PAD(k->ne[2], 64) * k->ne[1] * k->ne[3] <= INT_MAX &&
-               int64_t(128) * GGML_PAD(q->ne[2], 128) * q->ne[1] * q->ne[3] <= INT_MAX;
+        const int64_t keys = k->ne[2] + (op->src[6] ? op->src[6]->ne[2] : 0);
+        return q->ne[0] * GGML_PAD(keys, 64) * k->ne[1] * k->ne[3] <= INT_MAX &&
+               q->ne[0] * GGML_PAD(q->ne[2], 128) * q->ne[1] * q->ne[3] <= INT_MAX;
     }
 
     static sage::Problem sage_rope_problem(const ggml_tensor* dst, const SDSageRopeAttentionParams& params) {
@@ -422,6 +426,21 @@ namespace sd_cuda {
         problem.rope.interleaved    = params.interleaved != 0;
         problem.rope.eps_q          = params.eps_q;
         problem.rope.eps_k          = params.eps_k;
+        if (const auto* k_prefix = dst->src[6]) {
+            // Same axis order as Q, K and V: [head_dim, heads, tokens, batch].
+            auto input = [](const ggml_tensor* t) {
+                sage::Input in;
+                in.data  = t->data;
+                in.token = int64_t(t->nb[2] / sizeof(float));
+                in.head  = int64_t(t->nb[1] / sizeof(float));
+                in.batch = int64_t(t->nb[3] / sizeof(float));
+                return in;
+            };
+            problem.rope.k_prefix      = input(k_prefix);
+            problem.rope.v_prefix      = input(dst->src[7]);
+            problem.rope.prefix_length = int(k_prefix->ne[2]);
+            problem.lk += problem.rope.prefix_length;
+        }
         return problem;
     }
 
@@ -506,7 +525,7 @@ namespace sd_cuda {
         SDSageRopeAttentionParams params;
         if (!p.count || index + 2 >= available || !sd_ggml_sage_rope_attn_describe(nodes[index], &params))
             return false;
-        for (int i = 3; i < 6; ++i) {
+        for (int i = 3; i < 8 && nodes[index]->src[i]; ++i) {
             if (std::find(nodes, nodes + index, nodes[index]->src[i]) != nodes + index)
                 return false;
         }

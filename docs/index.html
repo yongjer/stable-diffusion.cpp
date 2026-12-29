@@ -93,7 +93,7 @@ footer{border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
 <div class="why">
 <div><strong>12.28 s to 5.88 s</strong><h3>Scaled FP8 models run as INT8</h3><p>Sampling time for FLUX.2 klein. At startup, the loader converts FP8 weights that come with scales to INT8 in memory. It takes about a second and leaves your file untouched. The original runs them as FP8, which this fork can also do.</p></div>
 <div><strong>0.95 s to 0.21 s</strong><h3>A new image decoder path</h3><p>Decode time for Z-Image-Turbo. The VAE runs in half precision with a memory layout that suits the GPU, on convolutions built with CUTLASS. It applies to FLUX.1-type VAEs. Others gain less, such as 0.97 s to 0.75 s for FLUX.2 klein.</p></div>
-<div><strong>49.78 s to 28.30 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for FIBO 2. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The attention fusion works for Z-Image, FIBO 2, Krea 2, and MOSS-Image so far.</p></div>
+<div><strong>49.78 s to 28.30 s</strong><h3>Fewer trips to memory</h3><p>Sampling time for FIBO 2. On an RTX 4060 Ti, the work between the big matrix multiplications is limited by memory bandwidth. Fused kernels hand results to each other directly instead of writing and rereading them. The attention fusion works for Z-Image, FIBO 2, Ideogram 4.6, Qwen-Image 2.1, Krea 2, and MOSS-Image so far.</p></div>
 <div><strong>Upstream included</strong><h3>You do not give up features</h3><p>The fork merges the original regularly, most recently on 28 December 2026. New models and upstream speedups arrive here too, and the fork's own work goes on top.</p></div>
 </div>
 </div></section>
@@ -143,11 +143,11 @@ cmake --build build -j</pre>
 const M=[
  {id:'klein',name:'FLUX.2 klein',info:'base 4B, FP8, CFG 4',t:[13.59,6.96],s:[12.28,5.88],about:'FLUX.2 klein gets its speed from running the FP8 file as INT8. Kept in FP8, this fork needs 10.97 s.'},
  {id:'zimage',name:'Z-Image-Turbo',info:'INT8',t:[6.05,4.30],s:[4.93,3.93]},
- {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[8.44,7.71],s:[6.11,5.75]}];
+ {id:'qwen',name:'Qwen-Image 2.1',info:'INT8, 8-step LoRA',t:[8.48,7.46],s:[6.11,5.49]}];
 const MORE=[
  {name:'FIBO 2',info:'INT8, 20 steps, CFG 5',t:[51.02,29.32]},
  {name:'MOSS-Image',info:'INT8, 20 steps, CFG 3',t:[20.32,18.03]},
- {name:'Ideogram 4.6',info:'INT8, 12 steps',t:[13.26,12.34]},
+ {name:'Ideogram 4.6',info:'INT8, 12 steps',t:[13.56,10.15]},
  {name:'FLUX.3 Image Klein',info:'Q8_0 as INT8, 16 steps',t:[10.26,8.69]},
  {name:'Krea 2 Turbo',info:'INT8, 8 steps',t:[9.51,8.94]},
  {name:'Mage-Flow Turbo',info:'INT8, 4 steps. 4 of 5 original images were black',t:[1.30,1.10]}];

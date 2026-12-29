@@ -58,6 +58,11 @@ The host-side quantization and launch code lives in `../sage_kernels.cuh`, which
 has no ggml dependency so the kernels can be tested standalone; `../sage_attention.cu`
 only adapts the ggml node.
 
+`attn_fp8.cuh` also runs head dimension 256, with a 64-query CTA and 16-query warps so
+the accumulators stay in registers and two CTAs fit in shared memory. Query scales are
+indexed by groups of 32 tokens, whatever the warp tile. The instruction buffer in
+`attn_utils.cuh` finishes one V tile at a time instead of keeping a buffer per tile.
+
 `attn_int8.cuh` is not part of upstream SageAttention. It keeps the per-thread
 INT8 Q/K pipeline and V token permutation of `attn_fp8.cuh`, and changes:
 

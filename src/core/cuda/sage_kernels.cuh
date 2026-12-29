@@ -64,10 +64,15 @@ namespace sd_cuda::sage {
         int64_t k_head_stride  = 0;
         int64_t k_token_stride = 0;
         int64_t k_batch_stride = 0;
-        int rot_half       = 0;
-        bool interleaved   = true;
-        float eps_q        = 1e-6f;
-        float eps_k        = 1e-6f;
+        int rot_half           = 0;
+        bool interleaved       = true;
+        float eps_q            = 1e-6f;
+        float eps_k            = 1e-6f;
+        // Keys and values of prefix_length tokens that precede k_src and Problem::v. These keys
+        // are already normalized and rotated; Problem::lk counts them.
+        Input k_prefix;
+        Input v_prefix;
+        int prefix_length = 0;
     };
 
     struct Problem {
@@ -206,6 +211,13 @@ namespace sd_cuda::sage {
 
     static __device__ __forceinline__ float load(const Input& t, size_t offset) {
         return t.f16 ? __half2float(static_cast<const half*>(t.data)[offset]) : static_cast<const float*>(t.data)[offset];
+    }
+
+    // Channel of a token when the first prefix tokens are stored in head and the others in rest.
+    static __device__ __forceinline__ float load_prefixed(const Input& rest, const Input& head, int prefix, int heads, int plane, int token, int channel) {
+        if (token < prefix)
+            return load(head, plane_offset(head, heads, plane) + size_t(token) * head.token + channel);
+        return load(rest, plane_offset(rest, heads, plane) + size_t(token - prefix) * rest.token + channel);
     }
 
     template <bool REORDER>
@@ -613,8 +625,8 @@ namespace sd_cuda::sage {
 
     // V [plane][head_dim][padded_kv] in the permuted, transposed token order that the 8-bit
     // MMA consumes: INT8 of V - mean, or FP8 E4M3.
-    template <int D, ValueQuant VALUE, bool REORDER>
-    static __device__ __forceinline__ void sage_quantize_value(const QuantArgs& a, int plane, int block) {
+    template <int D, ValueQuant VALUE, bool REORDER, bool PREFIXED = false>
+    static __device__ __forceinline__ void sage_quantize_value(const QuantArgs& a, int plane, int block, const Input* head = nullptr, int prefix = 0) {
         __shared__ uint8_t tile[32][D + 4];
         const int first    = block * 32;
         const size_t base  = plane_offset(a.v, a.hk, plane);
@@ -626,7 +638,10 @@ namespace sd_cuda::sage {
             const int channel = i % D;
             float value       = 0.0f;
             if (token < a.lk && channel < a.head_dim) {
-                value = load(a.v, base + size_t(input_token<REORDER>(a.v, plane, a.lk, token)) * a.v.token + channel);
+                if constexpr (PREFIXED)
+                    value = load_prefixed(a.v, *head, prefix, a.hk, plane, token, channel);
+                else
+                    value = load(a.v, base + size_t(input_token<REORDER>(a.v, plane, a.lk, token)) * a.v.token + channel);
                 if constexpr (VALUE == ValueQuant::Int8)
                     value -= mean[channel];
                 value /= scale[channel];
@@ -664,39 +679,45 @@ namespace sd_cuda::sage {
         }
     }
 
-    // In-register RMSNorm + affine + RoPE for D=128 (4 floats per lane). Interleaved RoPE pairs
-    // neighbouring channels; otherwise channel c pairs with c + 64, which the same lane holds.
-    template <bool INTERLEAVED, typename T>
-    static __device__ __forceinline__ void apply_rms_rope_128(const T* __restrict__ x_row,
-                                                              const float* __restrict__ weight,
-                                                              const float* __restrict__ pe,
-                                                              int token,
-                                                              int rot_half,
-                                                              float eps,
-                                                              int lane,
-                                                              float (&out)[4]) {
-        float v[4], sums[4];
+    // In-register RMSNorm + affine + RoPE with D / 32 floats per lane. Interleaved RoPE pairs
+    // neighbouring channels; otherwise channel c pairs with c + D / 2, which the same lane holds.
+    template <int D, bool INTERLEAVED, typename T>
+    static __device__ __forceinline__ void apply_rms_rope(const T* __restrict__ x_row,
+                                                          const float* __restrict__ weight,
+                                                          const float* __restrict__ pe,
+                                                          int token,
+                                                          int rot_half,
+                                                          float eps,
+                                                          int lane,
+                                                          float (&out)[D / 32]) {
+        constexpr int N = D / 32;
+        float v[N], sums[N];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < N; ++j) {
             v[j]    = float(x_row[j * 32 + lane]);
             sums[j] = warp_reduce_sum_rn(__fmul_rn(v[j], v[j]));
         }
-        const float sum   = __fadd_rn(__fadd_rn(sums[0], sums[2]), __fadd_rn(sums[1], sums[3]));
-        const float scale = rsqrtf(sum / 128.0f + eps);
+#pragma unroll
+        for (int half_width = N / 2; half_width > 0; half_width /= 2) {
+#pragma unroll
+            for (int j = 0; j < half_width; ++j)
+                sums[j] = __fadd_rn(sums[j], sums[j + half_width]);
+        }
+        const float scale = rsqrtf(sums[0] / float(D) + eps);
         if constexpr (!INTERLEAVED) {
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < N / 2; ++j) {
                 const int col  = j * 32 + lane;
                 const float a  = __fmul_rn(__fmul_rn(scale, v[j]), weight[col]);
-                const float b  = __fmul_rn(__fmul_rn(scale, v[j + 2]), weight[col + 64]);
+                const float b  = __fmul_rn(__fmul_rn(scale, v[j + N / 2]), weight[col + D / 2]);
                 const float* m = pe + 4 * (size_t(token) * rot_half + col);
                 out[j]         = __fsub_rn(__fmul_rn(a, m[0]), __fmul_rn(b, m[2]));
-                out[j + 2]     = __fadd_rn(__fmul_rn(a, m[2]), __fmul_rn(b, m[0]));
+                out[j + N / 2] = __fadd_rn(__fmul_rn(a, m[2]), __fmul_rn(b, m[0]));
             }
             return;
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < N; ++j) {
             const int col     = j * 32 + lane;
             const float value = __fmul_rn(__fmul_rn(scale, v[j]), weight[col]);
             float rotated     = value;
@@ -728,44 +749,45 @@ namespace sd_cuda::sage {
         float* q_scale;
     };
 
-    // Single-pass fused Q RMSNorm + RoPE + per-thread INT8 quantization (D=128).
-    template <typename T, bool INTERLEAVED>
-    static __global__ void __launch_bounds__(256) sage_rope_quantize_q_128(const RopeQuantQArgs a) {
-        const int block   = blockIdx.x;
-        const int plane   = blockIdx.y;
-        const int group   = threadIdx.x / 32;
-        const int lane    = threadIdx.x % 32;
-        const int batch   = plane / a.hq;
-        const int head    = plane % a.hq;
-        const T* base     = static_cast<const T*>(a.q_src) + size_t(batch) * a.batch_stride + size_t(head) * a.head_stride;
+    // Single-pass fused Q RMSNorm + RoPE + per-thread INT8 quantization.
+    template <int D, typename T, bool INTERLEAVED>
+    static __global__ void __launch_bounds__(256) sage_rope_quantize_q(const RopeQuantQArgs a) {
+        const int block = blockIdx.x;
+        const int plane = blockIdx.y;
+        const int group = threadIdx.x / 32;
+        const int lane  = threadIdx.x % 32;
+        const int batch = plane / a.hq;
+        const int head  = plane % a.hq;
+        const T* base   = static_cast<const T*>(a.q_src) + size_t(batch) * a.batch_stride + size_t(head) * a.head_stride;
 
-        float values[16];
+        constexpr int N = D / 32;
+        float values[4 * N];
         float amax = 0.0f;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int token = block * 32 + r * 8 + group;
-            float rot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+            float rot[N]    = {};
             if (token < a.lq) {
-                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * a.token_stride, a.q_w, a.pe, token, a.rot_half, a.eps, lane, rot);
+                apply_rms_rope<D, INTERLEAVED>(base + size_t(token) * a.token_stride, a.q_w, a.pe, token, a.rot_half, a.eps, lane, rot);
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                values[r * 4 + j] = rot[j];
+            for (int j = 0; j < N; ++j) {
+                values[r * N + j] = rot[j];
                 amax              = fmaxf(amax, fabsf(rot[j]));
             }
         }
         const float scale = warp_reduce_max(amax) / 127.0f + 1e-7f;
         if (lane == 0)
             a.q_scale[(size_t(plane) * a.q_blocks + block) * 8 + group] = scale;
-        int8_t* out = a.q_out + size_t(plane) * a.lq * 128;
+        int8_t* out = a.q_out + size_t(plane) * a.lq * D;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int token = block * 32 + r * 8 + group;
             if (token < a.lq) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float val                          = values[r * 4 + j] / scale;
-                    out[size_t(token) * 128 + j * 32 + lane] = int8_t(__float2int_rz(val + copysignf(0.5f, val)));
+                for (int j = 0; j < N; ++j) {
+                    const float val                        = values[r * N + j] / scale;
+                    out[size_t(token) * D + j * 32 + lane] = int8_t(__float2int_rz(val + copysignf(0.5f, val)));
                 }
             }
         }
@@ -788,13 +810,31 @@ namespace sd_cuda::sage {
         float* k_mean;
         float* v_scale;
         float fp8_max;
+        Input k_prefix;
+        Input v_prefix;
+        int prefix;
     };
 
+    // One key row after RMSNorm + RoPE; prefix rows are stored that way.
+    template <int D, typename T, bool INTERLEAVED>
+    static __device__ __forceinline__ void rope_key_row(const RopeKStatsVArgs& a, int plane, int token, int lane, float (&out)[D / 32]) {
+        if (token < a.prefix) {
+            const size_t row = plane_offset(a.k_prefix, a.heads, plane) + size_t(token) * a.k_prefix.token;
+#pragma unroll
+            for (int j = 0; j < D / 32; ++j)
+                out[j] = load(a.k_prefix, row + j * 32 + lane);
+            return;
+        }
+        const T* base = static_cast<const T*>(a.k_src) + size_t(plane / a.heads) * a.k_batch_stride + size_t(plane % a.heads) * a.k_head_stride;
+        token -= a.prefix;
+        apply_rms_rope<D, INTERLEAVED>(base + size_t(token) * a.k_token_stride, a.k_w, a.pe, token, a.rot_half, a.eps_k, lane, out);
+    }
+
     // blockIdx.z == 0: per-channel k_mean of K after RMSNorm + RoPE. The rotated K is not
-    // stored: sage_rope_quantize_kv_128 recomputes it, which costs less than an FP32 round trip.
+    // stored: sage_rope_quantize_kv recomputes it, which costs less than an FP32 round trip.
     // blockIdx.z == 1: per-channel V FP8 absmax scale.
-    template <typename T, bool INTERLEAVED>
-    static __global__ void __launch_bounds__(256) sage_rope_k_stats_v_128(const RopeKStatsVArgs a) {
+    template <int D, typename T, bool INTERLEAVED>
+    static __global__ void __launch_bounds__(256) sage_rope_k_stats_v(const RopeKStatsVArgs a) {
         const int plane  = blockIdx.y;
         const int chunks = gridDim.x;
         const int per    = (a.length + chunks - 1) / chunks;
@@ -802,37 +842,35 @@ namespace sd_cuda::sage {
         const int end    = min(a.length, begin + per);
 
         if (blockIdx.z == 0) {
-            const int warp    = threadIdx.x / 32;
-            const int lane    = threadIdx.x % 32;
-            const int batch   = plane / a.heads;
-            const int head    = plane % a.heads;
-            const T* base     = static_cast<const T*>(a.k_src) + size_t(batch) * a.k_batch_stride + size_t(head) * a.k_head_stride;
+            const int warp  = threadIdx.x / 32;
+            const int lane  = threadIdx.x % 32;
+            constexpr int N = D / 32;
 
-            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float sum[N] = {};
             for (int token = begin + warp; token < end; token += 8) {
-                float rot[4];
-                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * a.k_token_stride, a.k_w, a.pe, token, a.rot_half, a.eps_k, lane, rot);
+                float rot[N];
+                rope_key_row<D, T, INTERLEAVED>(a, plane, token, lane, rot);
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < N; ++j)
                     sum[j] += rot[j];
             }
-            __shared__ float sh_sum[8][128];
+            __shared__ float sh_sum[8][D];
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < N; ++j)
                 sh_sum[warp][j * 32 + lane] = sum[j];
             __syncthreads();
 
-            if (threadIdx.x < 128) {
+            if (threadIdx.x < D) {
                 const int ch = threadIdx.x;
                 float total  = 0.0f;
 #pragma unroll
                 for (int w = 0; w < 8; ++w)
                     total += sh_sum[w][ch];
                 if (chunks > 1) {
-                    float* partial = a.partial + (size_t(plane) * chunks + blockIdx.x) * 3 * 128 + ch;
+                    float* partial = a.partial + (size_t(plane) * chunks + blockIdx.x) * 3 * D + ch;
                     partial[0]     = total;
                 } else {
-                    a.k_mean[size_t(plane) * 128 + ch] = total / a.length;
+                    a.k_mean[size_t(plane) * D + ch] = total / a.length;
                 }
             }
             if (chunks > 1) {
@@ -845,30 +883,29 @@ namespace sd_cuda::sage {
                 if (!last)
                     return;
                 __threadfence();
-                if (threadIdx.x < 128) {
+                if (threadIdx.x < D) {
                     const int ch     = threadIdx.x;
-                    const float* src = a.partial + size_t(plane) * chunks * 3 * 128 + ch;
+                    const float* src = a.partial + size_t(plane) * chunks * 3 * D + ch;
                     float total      = 0.0f;
-                    for (int c = 0; c < chunks; ++c, src += 3 * 128)
+                    for (int c = 0; c < chunks; ++c, src += 3 * D)
                         total += __ldcg(src);
-                    a.k_mean[size_t(plane) * 128 + ch] = total / a.length;
+                    a.k_mean[size_t(plane) * D + ch] = total / a.length;
                 }
             }
             return;
         }
 
-        // V FP8 absmax statistics (identical to sage_kv_stats<128> for blockIdx.z == 1).
-        constexpr int ROWS = 2;
-        const int channel  = threadIdx.x % 128;
-        const int row      = threadIdx.x / 128;
+        // V FP8 absmax statistics (identical to sage_kv_stats<D> for blockIdx.z == 1).
+        constexpr int ROWS = 256 / D;
+        const int channel  = threadIdx.x % D;
+        const int row      = threadIdx.x / D;
         float lo = INFINITY, hi = -INFINITY;
-        const size_t base = plane_offset(a.v, a.heads, plane) + channel;
-        int token         = begin + row;
+        int token = begin + row;
         for (; token + 7 * ROWS < end; token += 8 * ROWS) {
             float x[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                x[j] = load(a.v, base + size_t(token + j * ROWS) * a.v.token);
+                x[j] = load_prefixed(a.v, a.v_prefix, a.prefix, a.heads, plane, token + j * ROWS, channel);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 lo = fminf(lo, x[j]);
@@ -876,23 +913,27 @@ namespace sd_cuda::sage {
             }
         }
         for (; token < end; token += ROWS) {
-            const float x = load(a.v, base + size_t(token) * a.v.token);
+            const float x = load_prefixed(a.v, a.v_prefix, a.prefix, a.heads, plane, token, channel);
             lo            = fminf(lo, x);
             hi            = fmaxf(hi, x);
         }
-        __shared__ float rows[2][256];
-        rows[0][threadIdx.x] = lo;
-        rows[1][threadIdx.x] = hi;
-        __syncthreads();
-        if (row == 0) {
-            lo = fminf(lo, rows[0][threadIdx.x + 128]);
-            hi = fmaxf(hi, rows[1][threadIdx.x + 128]);
+        if constexpr (ROWS > 1) {
+            __shared__ float rows[2][256];
+            rows[0][threadIdx.x] = lo;
+            rows[1][threadIdx.x] = hi;
+            __syncthreads();
+            if (row == 0) {
+                for (int i = 1; i < ROWS; ++i) {
+                    lo = fminf(lo, rows[0][threadIdx.x + i * D]);
+                    hi = fmaxf(hi, rows[1][threadIdx.x + i * D]);
+                }
+            }
         }
         if (chunks > 1) {
-            float* partial = a.partial + ((size_t(gridDim.y) + plane) * chunks + blockIdx.x) * 3 * 128 + channel;
+            float* partial = a.partial + ((size_t(gridDim.y) + plane) * chunks + blockIdx.x) * 3 * D + channel;
             if (row == 0) {
-                partial[128] = lo;
-                partial[256] = hi;
+                partial[D]     = lo;
+                partial[2 * D] = hi;
             }
             __threadfence();
             __shared__ bool last;
@@ -904,50 +945,50 @@ namespace sd_cuda::sage {
                 return;
             __threadfence();
             if (row == 0) {
-                const float* src = partial - size_t(blockIdx.x) * 3 * 128;
+                const float* src = partial - size_t(blockIdx.x) * 3 * D;
                 lo = INFINITY, hi = -INFINITY;
-                for (int c = 0; c < chunks; ++c, src += 3 * 128) {
-                    lo = fminf(lo, __ldcg(src + 128));
-                    hi = fmaxf(hi, __ldcg(src + 256));
+                for (int c = 0; c < chunks; ++c, src += 3 * D) {
+                    lo = fminf(lo, __ldcg(src + D));
+                    hi = fmaxf(hi, __ldcg(src + 2 * D));
                 }
             }
         }
         if (row == 0)
-            a.v_scale[size_t(plane) * 128 + channel] = fmaxf(fmaxf(hi, -lo), 1e-7f) / a.fp8_max;
+            a.v_scale[size_t(plane) * D + channel] = fmaxf(fmaxf(hi, -lo), 1e-7f) / a.fp8_max;
     }
 
-    // Quantizes K and V after sage_rope_k_stats_v_128. Each warp owns whole K tokens, so it
+    // Quantizes K and V after sage_rope_k_stats_v. Each warp owns whole K tokens, so it
     // repeats the RMSNorm + RoPE of the statistics pass with bit-identical results.
-    template <typename T, bool INTERLEAVED>
-    static __global__ void __launch_bounds__(256) sage_rope_quantize_kv_128(const QuantArgs a, const RopeKStatsVArgs rope) {
+    template <int D, typename T, bool INTERLEAVED>
+    static __global__ void __launch_bounds__(256) sage_rope_quantize_kv(const QuantArgs a, const RopeKStatsVArgs rope) {
         int block = blockIdx.x;
         if (block >= a.k_blocks * a.kv_planes) {
             block -= a.k_blocks * a.kv_planes;
-            sage_quantize_value<128, ValueQuant::Fp8, false>(a, block / a.v_blocks, block % a.v_blocks);
+            sage_quantize_value<D, ValueQuant::Fp8, false, true>(a, block / a.v_blocks, block % a.v_blocks, &rope.v_prefix, rope.prefix);
             return;
         }
         const int plane   = block / a.k_blocks;
         block             = block % a.k_blocks;
         const int warp    = threadIdx.x / 32;
         const int lane    = threadIdx.x % 32;
-        const T* base     = static_cast<const T*>(rope.k_src) + size_t(plane / a.hk) * rope.k_batch_stride + size_t(plane % a.hk) * rope.k_head_stride;
-        const float* mean = a.k_mean + size_t(plane) * 128;
-        float values[32];
+        const float* mean = a.k_mean + size_t(plane) * D;
+        constexpr int N   = D / 32;
+        float values[8 * N];
 #pragma unroll
         for (int row = 0; row < 8; ++row) {
             const int token = sage_key_token(block, warp, row);
-            float rot[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+            float rot[N]    = {};
             if (token < a.lk) {
-                apply_rms_rope_128<INTERLEAVED>(base + size_t(token) * rope.k_token_stride, rope.k_w, rope.pe, token, rope.rot_half, rope.eps_k, lane, rot);
+                rope_key_row<D, T, INTERLEAVED>(rope, plane, token, lane, rot);
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < N; ++j)
                     rot[j] -= mean[j * 32 + lane];
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                values[row * 4 + j] = rot[j];
+            for (int j = 0; j < N; ++j)
+                values[row * N + j] = rot[j];
         }
-        sage_store_key<128>(a, plane, block, values);
+        sage_store_key<D>(a, plane, block, values);
     }
 
     // Per-warp INT8 groups of TOKENS tokens for the FP16 PV kernel.
@@ -1143,7 +1184,7 @@ namespace sd_cuda::sage {
         const int hq = p.hq, hk = p.hk, batch = p.batch;
         const Buffers b(data, work);
         bool prepared = false;
-        if constexpr (D == 128 && !ROTATE) {
+        if constexpr (D >= 128 && !ROTATE) {
             if (p.rope.enabled) {
                 const int kv_planes = hk * batch;
                 const int q_planes  = hq * batch;
@@ -1156,40 +1197,41 @@ namespace sd_cuda::sage {
                 RopeQuantQArgs q_args = {p.rope.q_src, p.rope.q_w, p.rope.pe,
                                          p.rope.q_head_stride, p.rope.q_token_stride, p.rope.q_batch_stride,
                                          p.rope.rot_half, p.rope.eps_q, lq, hq, q_blocks, b.q, b.q_scale};
-                auto quantize_q       = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_q_128<half, true> : sage_rope_quantize_q_128<half, false>)
-                                             : (p.rope.interleaved ? sage_rope_quantize_q_128<float, true> : sage_rope_quantize_q_128<float, false>);
+                auto quantize_q       = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_q<D, half, true> : sage_rope_quantize_q<D, half, false>)
+                                                   : (p.rope.interleaved ? sage_rope_quantize_q<D, float, true> : sage_rope_quantize_q<D, float, false>);
                 quantize_q<<<dim3(q_blocks, q_planes), 256, 0, stream>>>(q_args);
 
                 RopeKStatsVArgs kv_args = {p.rope.k_src, p.rope.k_w, p.rope.pe,
                                            p.rope.k_head_stride, p.rope.k_token_stride, p.rope.k_batch_stride,
                                            p.rope.rot_half, p.rope.eps_k, p.v, hk, lk,
                                            reinterpret_cast<float*>(data + work.stats), counters,
-                                           b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f};
-                auto k_stats_v          = p.rope.f16 ? (p.rope.interleaved ? sage_rope_k_stats_v_128<half, true> : sage_rope_k_stats_v_128<half, false>)
-                                             : (p.rope.interleaved ? sage_rope_k_stats_v_128<float, true> : sage_rope_k_stats_v_128<float, false>);
+                                           b.k_mean, b.v_scale, PLUS_PLUS ? 2.25f : 448.0f,
+                                           p.rope.k_prefix, p.rope.v_prefix, p.rope.prefix_length};
+                auto k_stats_v          = p.rope.f16 ? (p.rope.interleaved ? sage_rope_k_stats_v<D, half, true> : sage_rope_k_stats_v<D, half, false>)
+                                                     : (p.rope.interleaved ? sage_rope_k_stats_v<D, float, true> : sage_rope_k_stats_v<D, float, false>);
                 k_stats_v<<<dim3(chunks, kv_planes, 2), 256, 0, stream>>>(kv_args);
 
-                QuantArgs qkv_args = {};
-                qkv_args.v           = p.v;
-                qkv_args.head_dim    = 128;
-                qkv_args.lq          = lq;
-                qkv_args.lk          = lk;
-                qkv_args.hq          = hq;
-                qkv_args.hk          = hk;
-                qkv_args.padded_kv   = padded;
-                qkv_args.k_blocks    = padded / 64;
-                qkv_args.v_blocks    = padded / 32;
-                qkv_args.q_planes    = q_planes;
-                qkv_args.kv_planes   = kv_planes;
-                qkv_args.k_out       = b.k;
-                qkv_args.v_out       = b.v;
-                qkv_args.k_scale     = b.k_scale;
-                qkv_args.k_mean      = b.k_mean;
-                qkv_args.v_scale     = b.v_scale;
-                qkv_args.v_mean      = b.v_mean;
-                const int kv_blocks  = qkv_args.k_blocks * kv_planes + qkv_args.v_blocks * kv_planes;
-                auto quantize_kv     = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_kv_128<half, true> : sage_rope_quantize_kv_128<half, false>)
-                                             : (p.rope.interleaved ? sage_rope_quantize_kv_128<float, true> : sage_rope_quantize_kv_128<float, false>);
+                QuantArgs qkv_args  = {};
+                qkv_args.v          = p.v;
+                qkv_args.head_dim   = D;
+                qkv_args.lq         = lq;
+                qkv_args.lk         = lk;
+                qkv_args.hq         = hq;
+                qkv_args.hk         = hk;
+                qkv_args.padded_kv  = padded;
+                qkv_args.k_blocks   = padded / 64;
+                qkv_args.v_blocks   = padded / 32;
+                qkv_args.q_planes   = q_planes;
+                qkv_args.kv_planes  = kv_planes;
+                qkv_args.k_out      = b.k;
+                qkv_args.v_out      = b.v;
+                qkv_args.k_scale    = b.k_scale;
+                qkv_args.k_mean     = b.k_mean;
+                qkv_args.v_scale    = b.v_scale;
+                qkv_args.v_mean     = b.v_mean;
+                const int kv_blocks = qkv_args.k_blocks * kv_planes + qkv_args.v_blocks * kv_planes;
+                auto quantize_kv    = p.rope.f16 ? (p.rope.interleaved ? sage_rope_quantize_kv<D, half, true> : sage_rope_quantize_kv<D, half, false>)
+                                                 : (p.rope.interleaved ? sage_rope_quantize_kv<D, float, true> : sage_rope_quantize_kv<D, float, false>);
                 quantize_kv<<<kv_blocks, 256, 0, stream>>>(qkv_args, kv_args);
                 prepared = true;
             }
@@ -1207,11 +1249,15 @@ namespace sd_cuda::sage {
         const float out_scale = work.output == SIZE_MAX ? 1.0f : p.v_scale;
         auto launch           = [&](auto* out) {
             using Output = std::remove_pointer_t<decltype(out)>;
-            auto kernel  = sageattention::qk_int_sv_f8_attn_kernel<128, 64, 32, 64, D,
-                                                                   sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerThread,
-                                                                   sageattention::QuantGranularity::kPerThread, float, true, Output,
-                                                                   sageattention::ComputeUnit::kCudaCore, sageattention::MaskMode::kNone, false, true, false, PLUS_PLUS>;
-            kernel<<<dim3(pad_to(lq, 128) / 128, hq, batch), dim3(32, 4), 256 * D, stream>>>(
+            // Halving the query tile at head dimension 256 keeps the accumulators in registers and
+            // lets two blocks share an SM.
+            constexpr int cta_q = D == 256 ? 64 : 128;
+            constexpr int warps = 4;
+            auto kernel         = sageattention::qk_int_sv_f8_attn_kernel<cta_q, 64, cta_q / warps, 64, D,
+                                                                                    sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerThread,
+                                                                                    sageattention::QuantGranularity::kPerThread, float, true, Output,
+                                                                                    sageattention::ComputeUnit::kCudaCore, sageattention::MaskMode::kNone, false, true, false, PLUS_PLUS>;
+            kernel<<<dim3(pad_to(lq, cta_q) / cta_q, hq, batch), dim3(32, warps), (cta_q + 2 * 64) * D, stream>>>(
                 b.q, b.k, b.v, out, nullptr, b.q_scale, b.k_scale, b.v_scale, nullptr, lq, lk, hq / hk,
                 D * lq * hq, D, D * lq, D * lk * hk, D, D * lk,
                 D * padded * hk, D * padded, padded, D * lq * hq, D * hq, D, p.scale, out_scale);
@@ -1342,21 +1388,17 @@ namespace sd_cuda::sage {
                 launched = rotate ? run_int8<D, true>(stream, p, data, work) : run_int8<D, false>(stream, p, data, work);
                 break;
             case Kernel::Fp8:
-            case Kernel::Fp8PlusPlus:
-                if constexpr (D <= 128) {
-                    const bool plus_plus = kernel == Kernel::Fp8PlusPlus;
+            case Kernel::Fp8PlusPlus: {
+                const bool plus_plus = kernel == Kernel::Fp8PlusPlus;
 #ifdef SD_SAGE_FP8_ROTATION
-                    // Operator tests compare rotated FP8 inputs; production SageAttention never rotates.
-                    if (rotate) {
-                        plus_plus ? run_fp8<D, true, true>(stream, p, data, work) : run_fp8<D, false, true>(stream, p, data, work);
-                        break;
-                    }
-#endif
-                    plus_plus ? run_fp8<D, true, false>(stream, p, data, work) : run_fp8<D, false, false>(stream, p, data, work);
-                } else {
-                    launched = false;
+                // Operator tests compare rotated FP8 inputs; production SageAttention never rotates.
+                if (rotate) {
+                    plus_plus ? run_fp8<D, true, true>(stream, p, data, work) : run_fp8<D, false, true>(stream, p, data, work);
+                    break;
                 }
-                break;
+#endif
+                plus_plus ? run_fp8<D, true, false>(stream, p, data, work) : run_fp8<D, false, false>(stream, p, data, work);
+            } break;
             case Kernel::Fp16Pv:
                 if constexpr (D <= 128)
                     run_fp16_pv<D>(stream, p, data, work);

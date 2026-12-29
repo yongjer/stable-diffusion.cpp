@@ -119,7 +119,8 @@ For example, from the build directory:
 
 SageAttention currently handles unmasked attention with head dimensions from
 1 through 128, including grouped-query attention, different query/key lengths,
-and multiple batches. CUDA and HIP round the head dimension up to a multiple
+and multiple batches. On CUDA, `sage2` and `sage2++` also handle a head dimension of
+exactly 256, which Ideogram 4 uses. CUDA and HIP round the head dimension up to a multiple
 of 64. Vulkan rounds it up to a multiple of 32. The original softmax scale is preserved,
 and the output is cropped back to the original dimension. Other attention
 operations in the diffusion model use FlashAttention.

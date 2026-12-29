@@ -747,7 +747,7 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
         return nullptr;
     }
     if (sparse ? (d_head != 128 || L_q != L_k || n_head != n_kv_head || mask != nullptr)
-               : (d_head <= 0 || d_head > (int8 ? 256 : 128))) {
+               : (d_head <= 0 || d_head > 256)) {
         return nullptr;
     }
     // INT8 attention takes the additive mask with the broadcast used by the default path:
@@ -821,22 +821,24 @@ ggml_tensor* ggml_ext_sage_rope_attn(GGMLRunnerContext* runner_ctx,
                                      float eps_k,
                                      bool interleaved,
                                      SDAttentionType attn_type,
-                                     float kv_scale) {
-    if (!runner_ctx || !runner_ctx->backend || !q || !k || !v || !q_w || !k_w || !pe)
+                                     float kv_scale,
+                                     ggml_tensor* k_prefix,
+                                     ggml_tensor* v_prefix) {
+    if (!runner_ctx || !runner_ctx->backend || !q || !k || !v || !q_w || !k_w || !pe || !k_prefix != !v_prefix)
         return nullptr;
     if (attn_type != SDAttentionType::SAGE && attn_type != SDAttentionType::SAGE2 &&
         attn_type != SDAttentionType::SAGE2_PLUS_PLUS)
         return nullptr;
     if (runner_ctx->attn_scale > 0.f)
         kv_scale = runner_ctx->attn_scale;
-    auto ctx                              = runner_ctx->ggml_ctx;
-    q_w                                   = ggml_ext_cont(runner_ctx, q_w);
-    k_w                                   = ggml_ext_cont(runner_ctx, k_w);
-    pe                                    = ggml_ext_cont(runner_ctx, pe);
-    const float scale                     = 1.0f / std::sqrt(float(q->ne[0]));
-    SDSageRopeAttentionParams params      = {scale, sd_sage_attn_mode(attn_type), kv_scale, eps_q, eps_k, interleaved ? 1 : 0};
-    ggml_tensor* inputs[6]                = {q, k, v, q_w, k_w, pe};
-    auto* out                             = ggml_ext_op_create(ctx, sd_ggml_sage_rope_attn_op(), inputs, 6, &params);
+    auto ctx                         = runner_ctx->ggml_ctx;
+    q_w                              = ggml_ext_cont(runner_ctx, q_w);
+    k_w                              = ggml_ext_cont(runner_ctx, k_w);
+    pe                               = ggml_ext_cont(runner_ctx, pe);
+    const float scale                = 1.0f / std::sqrt(float(q->ne[0]));
+    SDSageRopeAttentionParams params = {scale, sd_sage_attn_mode(attn_type), kv_scale, eps_q, eps_k, interleaved ? 1 : 0};
+    ggml_tensor* inputs[]            = {q, k, v, q_w, k_w, pe, k_prefix, v_prefix};
+    auto* out                        = ggml_ext_op_create(ctx, sd_ggml_sage_rope_attn_op(), inputs, k_prefix ? 8 : 6, &params);
     if (!out || !ggml_backend_supports_op(runner_ctx->backend, out))
         return nullptr;
     return ggml_reshape_3d(ctx, out, q->ne[0] * q->ne[1], q->ne[2], q->ne[3]);

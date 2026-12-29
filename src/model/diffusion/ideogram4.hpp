@@ -230,6 +230,16 @@ namespace Ideogram4 {
             blocks["norm_k"] = std::make_shared<RMSNorm>(head_dim, config.norm_eps);
         }
 
+        bool has_convrot_i8(const GGMLRunnerContext* ctx) const {
+            for (const char* name : {"qkv", "to_q", "to_k", "to_v"}) {
+                auto it = blocks.find(name);
+                if (it != blocks.end() && !std::dynamic_pointer_cast<Linear>(it->second)->has_convrot_i8(ctx)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* pe,
@@ -261,6 +271,16 @@ namespace Ideogram4 {
                 v = view(2);
             }
 
+#ifndef SD_USE_UPSTREAM_GGML
+            if (mask == nullptr && !ctx->weight_adapter) {
+                auto attn = ggml_ext_sage_rope_attn(ctx, q, k, v, norm_q->get_weight(), norm_k->get_weight(), pe,
+                                                    norm_q->get_eps(), norm_k->get_eps(), false, ctx->attn_type, 1.f / 128.f);
+                if (attn) {
+                    return out_proj->forward(ctx, attn);
+                }
+            }
+#endif
+
             q = norm_q->forward(ctx, q);
             k = norm_k->forward(ctx, k);
 
@@ -276,6 +296,11 @@ namespace Ideogram4 {
             blocks["w1"] = make_linear(dim, hidden_dim, false);
             blocks["w2"] = make_linear(hidden_dim, dim, false);
             blocks["w3"] = make_linear(dim, hidden_dim, false);
+        }
+
+        bool has_convrot_i8(const GGMLRunnerContext* ctx) const {
+            return std::dynamic_pointer_cast<Linear>(blocks.at("w1"))->has_convrot_i8(ctx) &&
+                   std::dynamic_pointer_cast<Linear>(blocks.at("w3"))->has_convrot_i8(ctx);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -303,38 +328,73 @@ namespace Ideogram4 {
             blocks["adaln_modulation"] = make_linear(config.adanln_dim, 4 * config.emb_dim, true);
         }
 
+        // Attention scale and gate, then feed-forward scale and gate.
+        using Modulation = std::vector<ggml_tensor*>;
+
+        // What a block needs to quantize the attention input of the block after it, and the result.
+        struct NextAttention {
+            std::shared_ptr<RMSNorm> norm;
+            ggml_tensor* scale     = nullptr;
+            ggml_tensor* quantized = nullptr;
+        };
+
+        Modulation compute_modulation(GGMLRunnerContext* ctx, ggml_tensor* adaln_input) {
+            auto adaln_modulation = std::dynamic_pointer_cast<Linear>(blocks["adaln_modulation"]);
+            return ggml_ext_chunk(ctx, adaln_modulation->forward(ctx, adaln_input), 4, 0);
+        }
+
+        bool can_prequantize_attention(const GGMLRunnerContext* ctx) const {
+            return !ctx->weight_adapter && std::dynamic_pointer_cast<Ideogram4Attention>(blocks.at("attention"))->has_convrot_i8(ctx);
+        }
+
+        std::shared_ptr<RMSNorm> get_attention_norm() const {
+            return std::dynamic_pointer_cast<RMSNorm>(blocks.at("attention_norm1"));
+        }
+
+        // quantized_x is the modulated attention input when the previous block already produced it.
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* pe,
-                             ggml_tensor* adaln_input,
-                             ggml_tensor* mask = nullptr) {
-            auto attention        = std::dynamic_pointer_cast<Ideogram4Attention>(blocks["attention"]);
-            auto feed_forward     = std::dynamic_pointer_cast<Ideogram4MLP>(blocks["feed_forward"]);
-            auto attention_norm1  = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm1"]);
-            auto ffn_norm1        = std::dynamic_pointer_cast<RMSNorm>(blocks["ffn_norm1"]);
-            auto attention_norm2  = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm2"]);
-            auto ffn_norm2        = std::dynamic_pointer_cast<RMSNorm>(blocks["ffn_norm2"]);
-            auto adaln_modulation = std::dynamic_pointer_cast<Linear>(blocks["adaln_modulation"]);
+                             const Modulation& mods,
+                             ggml_tensor* mask        = nullptr,
+                             ggml_tensor* quantized_x = nullptr,
+                             NextAttention* next      = nullptr) {
+            auto attention       = std::dynamic_pointer_cast<Ideogram4Attention>(blocks["attention"]);
+            auto feed_forward    = std::dynamic_pointer_cast<Ideogram4MLP>(blocks["feed_forward"]);
+            auto attention_norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm1"]);
+            auto ffn_norm1       = std::dynamic_pointer_cast<RMSNorm>(blocks["ffn_norm1"]);
+            auto attention_norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm2"]);
+            auto ffn_norm2       = std::dynamic_pointer_cast<RMSNorm>(blocks["ffn_norm2"]);
 
-            auto mod       = adaln_modulation->forward(ctx, adaln_input);
-            auto mods      = ggml_ext_chunk(ctx, mod, 4, 0);
-            auto scale_msa = mods[0];
-            auto gate_msa  = to_token_modulation(ctx->ggml_ctx, ggml_tanh(ctx->ggml_ctx, mods[1]));
-            auto scale_mlp = mods[2];
-            auto gate_mlp  = to_token_modulation(ctx->ggml_ctx, ggml_tanh(ctx->ggml_ctx, mods[3]));
+            // Adds the gated output to x. When the backend can fuse it, also returns the quantized
+            // input of the next projection, which is the normalized and modulated sum.
+            auto add_residual = [&](ggml_tensor* out, std::shared_ptr<RMSNorm> post, ggml_tensor* gate, std::shared_ptr<RMSNorm> pre, ggml_tensor* scale) -> ggml_tensor* {
+#ifndef SD_USE_UPSTREAM_GGML
+                if (pre && !ctx->weight_adapter && x->ne[2] == 1 && x->ne[3] == 1) {
+                    auto fused = ggml_ext_rms_affine_convrot(ctx, out, x, post->get_weight(), gate, pre->get_weight(), scale,
+                                                             post->get_eps(), pre->get_eps(), 256, true);
+                    if (fused.x_new && fused.x_q) {
+                        x = fused.x_new;
+                        return fused.x_q;
+                    }
+                }
+#endif
+                gate = to_token_modulation(ctx->ggml_ctx, ggml_tanh(ctx->ggml_ctx, gate));
+                x    = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, post->forward(ctx, out), gate));
+                return nullptr;
+            };
 
-            auto attn_out = attention_norm1->forward(ctx, x);
-            attn_out      = modulate(ctx, attn_out, scale_msa);
-            attn_out      = attention->forward(ctx, attn_out, pe, mask);
-            attn_out      = attention_norm2->forward(ctx, attn_out);
-            x             = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, attn_out, gate_msa));
-
-            auto ffn_out = ffn_norm1->forward(ctx, x);
-            ffn_out      = modulate(ctx, ffn_out, scale_mlp);
-            ffn_out      = feed_forward->forward(ctx, ffn_out);
-            ffn_out      = ffn_norm2->forward(ctx, ffn_out);
-            x            = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, ffn_out, gate_mlp));
-
+            auto attn_in  = quantized_x ? quantized_x : modulate(ctx, attention_norm1->forward(ctx, x), mods[0]);
+            auto attn_out = attention->forward(ctx, attn_in, pe, mask);
+            auto ffn_in   = add_residual(attn_out, attention_norm2, mods[1], feed_forward->has_convrot_i8(ctx) ? ffn_norm1 : nullptr, mods[2]);
+            if (!ffn_in) {
+                ffn_in = modulate(ctx, ffn_norm1->forward(ctx, x), mods[2]);
+            }
+            auto ffn_out   = feed_forward->forward(ctx, ffn_in);
+            auto quantized = add_residual(ffn_out, ffn_norm2, mods[3], next ? next->norm : nullptr, next ? next->scale : nullptr);
+            if (next) {
+                next->quantized = quantized;
+            }
             return x;
         }
     };
@@ -475,10 +535,32 @@ namespace Ideogram4 {
             auto t_cond      = t_embedding->forward(ctx, timestep);
             auto adaln_input = ggml_silu(ctx->ggml_ctx, adaln_proj->forward(ctx, t_cond));
 
+            auto get_block = [&](int64_t i) {
+                return std::dynamic_pointer_cast<Ideogram4TransformerBlock>(blocks["layers." + std::to_string(i)]);
+            };
+            ggml_tensor* quantized = nullptr;
+            Ideogram4TransformerBlock::Modulation mods;
             for (int i = 0; i < config.num_layers; ++i) {
-                auto block = std::dynamic_pointer_cast<Ideogram4TransformerBlock>(blocks["layers." + std::to_string(i)]);
-                h          = block->forward(ctx, h, pe, adaln_input, nullptr);
-                sd::ggml_graph_cut::mark_graph_cut(h, "ideogram4.layers." + std::to_string(i), "hidden");
+                auto block = get_block(i);
+                if (mods.empty()) {
+                    mods = block->compute_modulation(ctx, adaln_input);
+                }
+                Ideogram4TransformerBlock::NextAttention next;
+                Ideogram4TransformerBlock::Modulation next_mods;
+                if (i + 1 < config.num_layers) {
+                    auto next_block = get_block(i + 1);
+                    if (next_block->can_prequantize_attention(ctx)) {
+                        next_mods  = next_block->compute_modulation(ctx, adaln_input);
+                        next.norm  = next_block->get_attention_norm();
+                        next.scale = next_mods[0];
+                    }
+                }
+                h         = block->forward(ctx, h, pe, mods, nullptr, quantized, &next);
+                quantized = next.quantized;
+                mods      = quantized ? std::move(next_mods) : Ideogram4TransformerBlock::Modulation{};
+                // A fused h and quantized are views of one tensor. Cutting there keeps later segments
+                // from recomputing the previous blocks to obtain quantized.
+                sd::ggml_graph_cut::mark_graph_cut(quantized ? quantized->view_src : h, "ideogram4.layers." + std::to_string(i), "hidden");
             }
 
             if (h->ne[1] > W * H) {

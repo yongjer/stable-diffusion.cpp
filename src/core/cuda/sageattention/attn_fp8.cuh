@@ -92,8 +92,12 @@ namespace sageattention {
             const uint32_t num_warp_block_q = gridDim.x * num_warps_q;
             q_scale_idx                     = batch_id * num_qo_heads * num_warp_block_q + head_id * num_warp_block_q + bx * num_warps_q + get_warp_idx_q<num_warps_q, num_warps_k>();
         } else if constexpr (Q_GRAN == QuantGranularity::kPerThread) {
-            const uint32_t num_warp_block_q = gridDim.x * num_warps_q;
-            q_scale_idx                     = batch_id * num_qo_heads * (num_warp_block_q * 8) + head_id * (num_warp_block_q * 8) + bx * (num_warps_q * 8) + get_warp_idx_q<num_warps_q, num_warps_k>() * 8 + lane_id / 4;
+            // Eight groups of four tokens per 32 queries; the quantizer pads the length to 128.
+            constexpr uint32_t group_tokens = 32;
+            static_assert(group_tokens % WARP_Q == 0 && CTA_Q % group_tokens == 0);
+            const uint32_t plane_scales = SAGE_DIV_CEIL(qo_len, 128) * (128 / group_tokens * 8);
+            const uint32_t warp_row     = bx * CTA_Q + get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q;
+            q_scale_idx                 = (batch_id * num_qo_heads + head_id) * plane_scales + warp_row / group_tokens * 8 + lane_id / 4;
         }
 
         if constexpr (K_GRAN == QuantGranularity::kPerBlock) {

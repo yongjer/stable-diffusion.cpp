@@ -48,11 +48,11 @@ Median of the warm images, in seconds. The last two columns are for this fork.
 | FLUX.2 klein base 4B, FP8 file | 13.59 | 6.96 | 12.28 to 5.88 | 0.97 to 0.75 | 12.9 |
 | FIBO 2 dev | 51.02 | 29.32 | 49.78 to 28.30 | 0.98 to 0.76 | 12.9 |
 | Z-Image-Turbo | 6.05 | 4.30 | 4.93 to 3.93 | 0.95 to 0.21 | 12.9 |
+| Ideogram 4.6 | 13.56 | 10.15 | 12.11 to 8.91 | 1.02 to 0.79 | 12.9 |
 | Mage-Flow Turbo | 1.30 | 1.10 | 1.04 to 0.78 | 0.17 to 0.16 | 12.9 |
 | FLUX.3 Image Klein, Q8_0 file | 10.26 | 8.69 | 9.13 to 7.79 | 0.95 to 0.73 | 12.9 |
+| Qwen-Image 2.1 | 8.48 | 7.46 | 6.11 to 5.49 | 1.79 to 1.40 | 12.6 |
 | MOSS-Image SFT | 20.32 | 18.03 | 19.19 to 17.13 | 0.95 to 0.73 | 12.9 |
-| Qwen-Image 2.1 | 8.44 | 7.71 | 6.11 to 5.75 | 1.74 to 1.39 | 12.6 |
-| Ideogram 4.6 | 13.26 | 12.34 | 11.83 to 11.15 | 0.99 to 0.77 | 12.9 |
 | Krea 2 Turbo | 9.51 | 8.94 | 7.99 to 7.53 | 1.05 to 0.95 | 12.9 |
 
 Upstream is `400a530` (2026-12-28). Its Mage-Flow row is not a valid result: 4 of the 5
@@ -109,7 +109,7 @@ helps more than removing arithmetic.
 | `sd.linear_i8.swiglu_split_convrot` | SwiGLU projections, then activation quantization | `src/core/cuda/int8.cu` |
 | `sd.linear_i8.rms_affine_convrot` | Output projection, then RMSNorm, residual, and quantization. Gates and scales can differ per token (FIBO 2) | `src/core/cuda/rms_affine.cu` |
 | `sd.linear_i8.situ_convrot` | SiTU projection, then activation quantization (MOSS-Image) | `src/core/cuda/int8.cu` |
-| `sd.linear_i8.sage_rope_attn_convrot` | QKV projection or separate Q, K, and V projections, QK RMSNorm, RoPE, SageAttention, an optional sigmoid gate with its projection (Krea 2), and quantization | `src/core/cuda/sage_attention.cu` |
+| `sd.linear_i8.sage_rope_attn_convrot` | QKV projection or separate Q, K, and V projections, QK RMSNorm, RoPE, SageAttention, an optional sigmoid gate with its projection (Krea 2), and quantization. It reads cached prompt keys and values directly (Qwen-Image 2.1) | `src/core/cuda/sage_attention.cu` |
 | `sd.quantize_i8_convrot.concat_swiglu` | SwiGLU, concatenation with the attention output, and quantization in FLUX.2 single-stream blocks | `src/core/cuda/int8.cu` |
 | `sd.vae_group_norm.v1` | GroupNorm, affine, and SiLU | `src/core/cuda/vae_group_norm.cu` |
 | `sd.vae_channel_rms_norm.v1` | Channel RMSNorm and SiLU without transposes | `src/core/cuda/vae_channel_norm.cu` |
@@ -125,9 +125,14 @@ Set `GGML_CUDA_DISABLE_FUSION=1` to turn fusions off when looking for a bug.
   4.19 million would saturate. The largest seen in Z-Image is about 1.1 million.
 - The fused attention projections keep Q, K, V, and the gate in FP16 without a scale, so
   values above 65504 would be clamped. The largest seen is 5568 in Z-Image, 959 in
-  MOSS-Image, 661 in Krea 2, and 24 in FIBO 2.
-- Krea 2 and MOSS-Image use the separate attention kernels when a LoRA runs in forward
-  mode, and MOSS-Image also with reference images.
+  MOSS-Image, 661 in Krea 2, 659 in Ideogram 4.6, 224 in Qwen-Image 2.1, and 24 in FIBO 2.
+- Every model with the attention fusion uses the separate attention kernels when a LoRA runs
+  in forward mode, and MOSS-Image also with reference images. Qwen-Image 2.1 uses them in the
+  first step, which fills the prompt cache.
+- Ideogram 4.6 has a head dimension of 256. Upstream runs such attention with FlashAttention
+  even with `--attn-type sage`. This fork runs it with SageAttention, so its images differ from
+  upstream by as much as SageAttention differs from FlashAttention in the other models. Use
+  `--attn-type flash` for full-precision attention.
 - Tile sizes were chosen on 34 SMs. Cards with many more SMs, such as the RTX
   4090 with 128, may prefer others.
 
@@ -135,8 +140,8 @@ Set `GGML_CUDA_DISABLE_FUSION=1` to turn fusions off when looking for a bug.
 
 1. Measure the rest of the scoreboard.
 2. Extend the fusions to the DiT blocks of other models. The attention fusion is only
-   wired into Z-Image, FIBO 2, Krea 2, and MOSS-Image. About three quarters of a Krea 2
-   step is INT8 GEMMs, so little is left to gain there.
+   wired into Z-Image, FIBO 2, Ideogram 4.6, Qwen-Image 2.1, Krea 2, and MOSS-Image. About
+   three quarters of a Krea 2 step is INT8 GEMMs, so little is left to gain there.
 3. Keep the residual stream in 16 bits. The fused norm kernel moves about 174 MB
    per call, mostly FP32 residuals. This changes the output, so it needs an image
    review.

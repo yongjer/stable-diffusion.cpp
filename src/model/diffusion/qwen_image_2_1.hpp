@@ -188,10 +188,35 @@ namespace Qwen {
             auto q = project("to_q");
             auto k = project("to_k");
             auto v = project("to_v");
-            q      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, q);
-            k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
-            q      = Rope::apply_rope(ctx, q, pe);
-            k      = Rope::apply_rope(ctx, k, pe);
+
+            auto norm_q = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]);
+            auto norm_k = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]);
+            auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out.0"]);
+            to_out->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
+
+            ggml_tensor *prefix_k = nullptr, *prefix_v = nullptr;
+            if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
+                prefix_k = ctx->load_cache_tensor(cache.name + ".k");
+                prefix_v = ctx->load_cache_tensor(cache.name + ".v");
+                GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
+#ifndef SD_USE_UPSTREAM_GGML
+                if (!ctx->weight_adapter && prefix_k->type == GGML_TYPE_F32 && prefix_v->type == GGML_TYPE_F32) {
+                    auto head_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, x->ne[2]);
+                    auto head_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, x->ne[2]);
+                    auto fused  = ggml_ext_sage_rope_attn(ctx, q, k, v, norm_q->get_weight(), norm_k->get_weight(), pe,
+                                                          norm_q->get_eps(), norm_k->get_eps(), true, ctx->attn_type, 1.f / 128.f,
+                                                          ggml_permute(ctx->ggml_ctx, head_k, 0, 2, 1, 3), head_v);
+                    if (fused) {
+                        return to_out->forward(ctx, fused);
+                    }
+                }
+#endif
+            }
+
+            q = norm_q->forward(ctx, q);
+            k = norm_k->forward(ctx, k);
+            q = Rope::apply_rope(ctx, q, pe);
+            k = Rope::apply_rope(ctx, k, pe);
             if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
                 // Preserve query-first attention evaluation while writing each layer's
                 // prefix before its full-sequence K/V can accumulate across layers.
@@ -220,9 +245,6 @@ namespace Qwen {
             };
             ggml_tensor* result = nullptr;
             if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
-                auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
-                auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
-                GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
                 if (prefix_k->type != k->type) {
                     prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
                 }
@@ -244,8 +266,6 @@ namespace Qwen {
                     result              = result == nullptr ? out : ggml_concat(ctx->ggml_ctx, result, out, 1);
                 }
             }
-            auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out.0"]);
-            to_out->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
             return to_out->forward(ctx, result);
         }
     };
@@ -487,8 +507,8 @@ namespace Qwen {
             }
             QwenImage21PrefixCache cache;
             if (prefix_cache_enabled && !prefix_cache_disabled && extra != nullptr && extra->prefix_id != 0 && layout.prefix_length > 0) {
-                cache.name          = "qwen_image_2_1.prefix." + std::to_string(extra->prefix_id) +
-                                      ".circular." + std::to_string(circular_x_enabled) + std::to_string(circular_y_enabled);
+                cache.name = "qwen_image_2_1.prefix." + std::to_string(extra->prefix_id) +
+                             ".circular." + std::to_string(circular_x_enabled) + std::to_string(circular_y_enabled);
                 cache.prefix_length = layout.prefix_length;
                 if (prefix_cache_type != GGML_TYPE_COUNT) {
                     cache.type = prefix_cache_type;
@@ -558,7 +578,7 @@ namespace Qwen {
                     }
                     auto ctx = get_context(graph);
                     auto out = model.forward(&ctx, make_input(x), make_input(*inputs.timesteps), cached ? nullptr : make_input(context),
-                                             ref_inputs, pe, layout, masks, checked_cache);
+                                                         ref_inputs, pe, layout, masks, checked_cache);
                     if (!flash_attn_used) {
                         return static_cast<ggml_cgraph*>(nullptr);
                     }
